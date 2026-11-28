@@ -23,12 +23,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
+      - name: Run tests
+        run: node scripts/test.mjs
       - name: Validate recipes
         run: node scripts/validate.mjs
       - name: Collect site files
         run: |
           mkdir _site
-          cp index.html style.css app.js recipes.json _site/
+          cp index.html style.css app.js github.js recipe-rules.js recipes.json _site/
       - uses: actions/upload-pages-artifact@v3
         if: github.event_name != 'pull_request'
         with:

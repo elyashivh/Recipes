@@ -1,55 +1,66 @@
-# המתכונים של המשפחה — Family Recipes
+# ספר המתכונים המשפחתי — Family Recipe Book
 
-A Hebrew recipe website for the family: https://elyashivh.github.io/Recipes/
+A private recipe book for one family: https://elyashivh.github.io/Recipes/
 
-Every recipe has **מצרכים** (ingredients) and **אופן ההכנה** (preparation steps).
-Anyone with the link can read; only the owner can add, edit or delete recipes.
+Built to the spec "אפיון אפליקציה: ספר המתכונים המשפחתי", phase 1 (MVP: F1–F3, F5–F8).
 
-## Adding recipes from the website
+- Sign in with an email code/link (or Google). The first person creates the family and becomes its admin;
+  everyone else joins with an invite link or the 6-character family code, and types their name the first time.
+- Roles: **admin** (invites, roles, categories), **member** (adds recipes), **viewer** (reads only).
+  Everyone, admins included, edits and deletes only the recipes they uploaded.
+- Recipes have a header (category + optional second category, description, source, times, servings, difficulty, tags),
+  **ingredients** (with groups like "לבצק"; amounts stored as numbers, shown as fractions) and **steps**, plus tips.
+- Home is a grid of categories with recipe counts and "recently added"; category lists sort by newest, name or
+  popularity and filter by tag; search covers names, ingredients and authors, with category/author/tag filters.
+- Adding a recipe is a 3-step wizard (details → ingredients → steps → preview) with paste-a-whole-list and a
+  saved draft. Hebrew, right-to-left, large text, works on phones, installs to the home screen,
+  reads saved recipes offline, and updates live when someone else adds a recipe.
 
-1. Open the site and tap **כניסת מנהל** at the bottom.
-2. Follow the steps on that page to create a GitHub token (one time per device):
-   fine-grained token → *Only select repositories* → **Recipes** → *Permissions* → **Contents: Read and write**.
-3. Paste it and tap **כניסה**. A **+ מתכון חדש** button appears; recipe pages get an **עריכה** button.
+Not yet built (spec phases 2–3): cooking mode and timers, scaling amounts by servings, comments and "הכנתי!",
+notifications, WhatsApp sharing of a recipe, import, shopping list, PDF book, version history, saving while offline.
 
-Saving commits `recipes.json` to `main`, which redeploys the site. Family members see the change
-within a minute or two. The token is stored only in that browser; **יציאה ממצב מנהל** removes it.
+## One-time setup (Supabase, free)
 
-## How it works
+1. Create a free account at https://supabase.com and a **New project** (any name, e.g. `recipes`; pick the
+   region closest to you; save the database password somewhere safe).
+2. **SQL Editor → New query**: paste all of [`supabase/schema.sql`](supabase/schema.sql) and press **Run**.
+3. **Authentication → URL Configuration**: set **Site URL** to `https://elyashivh.github.io/Recipes/`
+   and add the same address under **Redirect URLs**.
+4. **Authentication → Emails → Templates → Magic Link**: add the sign-in code to the message, e.g.
+   `<p>או הקלידו את הקוד: <b>{{ .Token }}</b></p>` (lets people who installed the app sign in by typing the code).
+5. **Project Settings → API**: copy the **Project URL** and the **anon / publishable** key into [`config.js`](config.js).
+   Both are safe to publish; the database only lets in signed-in family members.
+6. Open the site and sign in first — you become the family's admin. Then share the invite from **פרופיל**.
+
+Optional: **Google sign-in** (Authentication → Providers → Google, needs a Google Cloud OAuth client), then set
+`googleSignIn: true` in `config.js`. Recommended if many relatives join at once: Supabase's built-in email
+sends only a few emails per hour; Google sign-in (or your own email service under Authentication → SMTP) avoids that.
+
+## How it's built
 
 | File | What it is |
 | --- | --- |
-| `recipes.json` | All recipes |
-| `index.html`, `style.css`, `app.js` | The website (Hebrew, right-to-left) |
-| `github.js` | Reads/writes `recipes.json` through the GitHub API (owner only) |
-| `recipe-rules.js` | Recipe rules shared by the website form and the deploy check |
-| `scripts/validate.mjs`, `scripts/test.mjs` | Deploy check and tests |
-| `.github/workflows/deploy.yml` | On every push to `main`: test, validate, publish to GitHub Pages |
+| `index.html`, `style.css`, `app.js` | The app's screens |
+| `data.js` | All Supabase calls (sign-in, reading, saving, live updates) |
+| `ingredients.js`, `recipe-rules.js` | Ingredient parsing/formatting, recipe rules, search and sort |
+| `main.js`, `config.js` | Start-up and connection settings |
+| `sw.js`, `manifest.webmanifest`, `icons/` | Installable app and offline support |
+| `supabase/schema.sql` | Tables, access rules, default categories and actions |
+| `.github/workflows/deploy.yml` | On every push to `main`: run all tests, then publish to GitHub Pages |
+| `.github/workflows/keepalive.yml` | Pings the database every 3 days so the free project isn't paused |
 
-If `recipes.json` has a mistake, the deploy stops and the live site stays as it was.
+Hosting is GitHub Pages (free, HTTPS) rather than Cloudflare Pages; recipes live only in Supabase, behind
+row-level security, so the public code holds no family data.
 
-### Recipe format
-
-```json
-{
-  "id": "עוגת-גבינה",
-  "title": "עוגת גבינה של סבתא",
-  "description": "optional",
-  "servings": "8",
-  "time": "שעה",
-  "from": "סבתא",
-  "tags": ["קינוח"],
-  "ingredients": ["500 גרם גבינה", "3 ביצים"],
-  "steps": ["מחממים תנור ל-170 מעלות.", "מערבבים ואופים 50 דקות."],
-  "notes": "optional"
-}
-```
-
-Required: `id` (letters, numbers, dashes — used in the link), `title`, `ingredients`, `steps`.
-
-## Running locally
+## Tests
 
 ```sh
-node scripts/test.mjs && node scripts/validate.mjs
-python3 -m http.server 8000   # open http://localhost:8000
+node scripts/test.mjs        # ingredient parsing, recipe rules, search/sort
+./scripts/test-db.sh         # database access rules on a throwaway local PostgreSQL (needs postgres binaries)
+node scripts/e2e.mjs         # browser tests in headless Chrome against an in-memory fake (tests/)
 ```
+
+`tests/e2e.html?s=demo` shows the app with sample data (no database needed) — handy for trying changes locally:
+`python3 -m http.server 8000`, then open http://localhost:8000/tests/e2e.html?s=demo.
+
+Backups: the admin can download everything as JSON from **פרופיל → גיבוי**.

@@ -1,0 +1,107 @@
+// All communication with Supabase. The app only talks to this object, so tests can swap in a fake.
+
+const RECIPE_FIELDS = [
+  "title", "category_id", "secondary_category_id", "description", "source", "prep_minutes", "cook_minutes",
+  "servings", "difficulty", "tags", "ingredients", "steps", "tips",
+];
+const CATEGORY_FIELDS = ["name", "icon", "color", "sort", "hidden"];
+
+const pick = (obj, keys) => Object.fromEntries(keys.filter((k) => k in obj).map((k) => [k, obj[k]]));
+
+export class OfflineError extends Error {}
+
+function friendly(error) {
+  const msg = error?.message || String(error);
+  if (/Failed to fetch|NetworkError|Load failed|network/i.test(msg)) {
+    return new OfflineError("אין חיבור לאינטרנט. נסו שוב כשהחיבור יחזור.");
+  }
+  if (/row-level security|permission denied/i.test(msg)) return new Error("אין לך הרשאה לפעולה הזו.");
+  if (error?.code === "PGRST116") return new Error("המתכון לא נמצא, או שאין לך הרשאה לערוך אותו.");
+  if (/rate limit|too many/i.test(msg)) return new Error("נשלחו יותר מדי בקשות. נסו שוב בעוד כמה דקות.");
+  if (/expired|invalid.*(otp|token)/i.test(msg)) return new Error("הקוד שגוי או שפג תוקפו. בקשו קוד חדש.");
+  return new Error(msg);
+}
+
+async function run(promise) {
+  let res;
+  try {
+    res = await promise;
+  } catch (e) {
+    throw friendly(e);
+  }
+  if (res.error) throw friendly(res.error);
+  return res.data;
+}
+
+export function createSupabaseData(sb) {
+  return {
+    // ----- sign-in -----
+    async getUser() {
+      const { data } = await sb.auth.getSession();
+      const u = data.session?.user;
+      return u ? { id: u.id, email: u.email } : null;
+    },
+    onSignOut(cb) {
+      sb.auth.onAuthStateChange((event) => { if (event === "SIGNED_OUT") cb(); });
+    },
+    sendEmailCode: (email, redirectTo) =>
+      run(sb.auth.signInWithOtp({ email, options: { emailRedirectTo: redirectTo, shouldCreateUser: true } })),
+    verifyEmailCode: (email, token) => run(sb.auth.verifyOtp({ email, token, type: "email" })),
+    signInWithGoogle: (redirectTo) => run(sb.auth.signInWithOAuth({ provider: "google", options: { redirectTo } })),
+    signOut: () => sb.auth.signOut(),
+
+    // ----- family -----
+    familyStatus: () => run(sb.rpc("family_status")),
+    createFamily: (displayName, familyName) =>
+      run(sb.rpc("create_family", { p_display_name: displayName, p_family_name: familyName })),
+    joinFamily: (code, displayName) => run(sb.rpc("join_family", { p_code: code, p_display_name: displayName })),
+
+    async loadAll() {
+      const [family, members, categories, recipes] = await Promise.all([
+        run(sb.from("family").select("name").single()),
+        run(sb.from("members").select("user_id, display_name, email, role, joined_at")),
+        run(sb.from("categories").select("*").order("sort").order("id")),
+        run(sb.from("recipes").select("*").order("created_at", { ascending: false }).limit(5000)),
+      ]);
+      return { family, members, categories, recipes };
+    },
+
+    // ----- recipes -----
+    saveRecipe(recipe) {
+      const fields = pick(recipe, RECIPE_FIELDS);
+      if (recipe.id) return run(sb.from("recipes").update(fields).eq("id", recipe.id).select().single());
+      return run(sb.from("recipes").insert(fields).select().single());
+    },
+    async deleteRecipe(id) {
+      const rows = await run(sb.from("recipes").delete().eq("id", id).select("id"));
+      if (!rows.length) throw new Error("המתכון לא נמצא, או שאין לך הרשאה למחוק אותו.");
+    },
+    bumpView: (id) => run(sb.rpc("bump_view", { p_recipe: id })),
+
+    // ----- members -----
+    updateMyName: (userId, name) => run(sb.from("members").update({ display_name: name }).eq("user_id", userId)),
+    setMemberRole: (userId, role) => run(sb.from("members").update({ role }).eq("user_id", userId)),
+    removeMember: (userId) => run(sb.from("members").delete().eq("user_id", userId)),
+    inviteCode: () => run(sb.rpc("invite_code")),
+    newInviteCode: () => run(sb.rpc("new_invite_code")),
+    renameFamily: (name) => run(sb.from("family").update({ name }).eq("id", 1)),
+
+    // ----- categories -----
+    saveCategory(cat) {
+      const fields = pick(cat, CATEGORY_FIELDS);
+      if (cat.id) return run(sb.from("categories").update(fields).eq("id", cat.id).select().single());
+      return run(sb.from("categories").insert(fields).select().single());
+    },
+    deleteCategory: (id, replacementId) => run(sb.rpc("delete_category", { p_id: id, p_replacement: replacementId })),
+
+    // ----- live updates: calls onChange when anyone in the family changes something -----
+    subscribe(onChange) {
+      const channel = sb.channel("family-changes");
+      for (const table of ["recipes", "categories", "members"]) {
+        channel.on("postgres_changes", { event: "*", schema: "public", table }, onChange);
+      }
+      channel.subscribe();
+      return () => sb.removeChannel(channel);
+    },
+  };
+}

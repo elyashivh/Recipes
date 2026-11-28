@@ -1,410 +1,1169 @@
-// המתכונים של המשפחה — static recipe site.
-// Everyone can read. The owner can add/edit/delete from the site after
-// saving a GitHub token on the admin page (#/admin); saves commit
-// recipes.json to the repo, which redeploys the site for everyone.
+// ספר המתכונים המשפחתי — the app's screens.
+// start({data, config}) is called by main.js (real Supabase) or by tests (in-memory fake).
 
-import { readRecipes, writeRecipes, checkToken, GitHubError } from "./github.js";
-import { recipeErrors, listErrors, applyChange } from "./recipe-rules.js";
+import { formatIngredient, parseIngredientLine, parseIngredientText, parseStepText, splitLines } from "./ingredients.js";
+import {
+  DIFFICULTY, ROLE, LIMITS, draftErrors, toOptionalInt, parseTags, totalMinutes, formatMinutes, matchesQuery, sortRecipes,
+} from "./recipe-rules.js";
+import { OfflineError } from "./data.js";
 
 const app = document.getElementById("app");
-const headerActions = document.getElementById("header-actions");
-const TOKEN_KEY = "recipes.githubToken";
+const nav = document.getElementById("nav");
+const banner = document.getElementById("banner");
+const toastBox = document.getElementById("toast");
 
-let recipes = [];
-let query = "";
-let flash = null; // {text, kind} shown once on the next page
-
-const tokenStore = {
-  get() {
-    try { return localStorage.getItem(TOKEN_KEY) || ""; } catch { return ""; }
-  },
-  set(v) {
-    try { v ? localStorage.setItem(TOKEN_KEY, v) : localStorage.removeItem(TOKEN_KEY); } catch {}
-  },
+const S = {
+  data: null, config: {}, user: null, me: null,
+  family: { name: "" }, members: [], categories: [], recipes: [],
+  offline: false, booted: false,
+  viewed: new Set(), checked: {}, tab: "ingredients",
+  search: { q: "", category: "", author: "", tag: "" },
+  wiz: null,
 };
-let token = tokenStore.get();
-const isOwner = () => Boolean(token);
 
-// ---------- helpers ----------
+// ================= helpers =================
 
-// Build DOM nodes safely (all recipe text goes in via textContent).
 function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
     if (v == null || v === false) continue;
     if (k === "text") node.textContent = v;
+    else if (k === "style" && typeof v === "object") for (const [p, val] of Object.entries(v)) node.style.setProperty(p, val);
     else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else if (k === "value") node.value = v;
     else node.setAttribute(k, v === true ? "" : v);
   }
-  for (const c of children.flat()) if (c != null) node.append(c);
+  for (const c of children.flat(Infinity)) if (c != null && c !== false) node.append(c);
   return node;
 }
 
-const enc = encodeURIComponent;
-const sortByTitle = (list) => list.slice().sort((a, b) => a.title.localeCompare(b.title, "he"));
-const findRecipe = (id) => recipes.find((r) => r.id === id);
+const store = {
+  get(k) { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } },
+  set(k, v) { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+};
 
-function setFlash(text, kind = "ok") { flash = { text, kind }; }
-function takeFlash() {
-  if (!flash) return null;
-  const node = el("p", { class: `flash flash-${flash.kind}`, role: "status", text: flash.text });
-  flash = null;
-  return node;
+let toastTimer;
+function toast(text, kind = "ok") {
+  toastBox.textContent = text;
+  toastBox.className = `toast toast-${kind}`;
+  toastBox.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (toastBox.hidden = true), kind === "error" ? 6000 : 3500);
 }
 
-function errorMessage(err) {
-  if (err instanceof GitHubError) {
-    if (err.status === 401) return "המפתח לא תקין או שפג תוקפו. עדכנו אותו בעמוד כניסת המנהל.";
-    if (err.status === 403 || err.status === 404) return "למפתח אין הרשאה לכתוב למאגר. ודאו שניתנה לו הרשאת Contents: Read and write למאגר Recipes.";
-    if (err.status === 409) return "הקובץ השתנה במקביל. נסו לשמור שוב.";
-    return `שגיאה מ-GitHub (${err.status}): ${err.message}`;
+// Run an action from a button: disable it while working, report errors.
+async function act(btn, busyText, fn) {
+  const label = btn?.textContent;
+  if (btn) { btn.disabled = true; if (busyText) btn.textContent = busyText; }
+  try {
+    return await fn();
+  } catch (e) {
+    toast(e.message || "משהו השתבש. נסו שוב.", "error");
+    return undefined;
+  } finally {
+    if (btn?.isConnected) { btn.disabled = false; btn.textContent = label; }
   }
-  if (err instanceof TypeError) return "אין חיבור לאינטרנט. בדקו את החיבור ונסו שוב.";
-  return err.message || "משהו השתבש. נסו שוב.";
 }
 
-// ---------- data ----------
+const go = (hash) => { location.hash = hash; };
+const canWrite = () => S.me && (S.me.role === "admin" || S.me.role === "member");
+const isAdmin = () => S.me?.role === "admin";
+const memberName = (id) => S.members.find((m) => m.user_id === id)?.display_name || "חבר/ה לשעבר";
+const catById = (id) => S.categories.find((c) => c.id === id);
+const visibleCategories = () => S.categories.filter((c) => !c.hidden).sort((a, b) => a.sort - b.sort || a.id - b.id);
+const inCategory = (r, id) => r.category_id === id || r.secondary_category_id === id;
+const recipeById = (id) => S.recipes.find((r) => r.id === id);
+const formatDate = (iso) => new Date(iso).toLocaleDateString("he-IL", { day: "numeric", month: "long", year: "numeric" });
 
-async function loadPublic() {
-  const res = await fetch("recipes.json", { cache: "no-cache" });
-  if (!res.ok) throw new Error(String(res.status));
-  return res.json();
+function pageHeader(title, { back, actions } = {}) {
+  return el("div", { class: "page-head" },
+    back ? el("a", { class: "back", href: back.href, text: `→ ${back.text}` }) : null,
+    el("div", { class: "page-title-row" }, el("h1", { class: "page-title", dir: "auto", text: title }), actions || null)
+  );
 }
 
-// The owner reads straight from GitHub so new recipes show up before the deploy finishes.
-async function loadRecipes() {
-  if (isOwner()) {
-    try {
-      recipes = sortByTitle((await readRecipes(token)).recipes);
-      return;
-    } catch (err) {
-      setFlash(errorMessage(err), "error");
+function setScreen(...nodes) {
+  app.replaceChildren(...nodes.flat().filter(Boolean));
+}
+
+// ================= start / sign-in =================
+
+export async function start({ data, config }) {
+  S.data = data;
+  S.config = config || {};
+  captureJoinCode();
+  if (!data) return renderNotConfigured();
+
+  const authError = readAuthErrorFromUrl();
+  let user = null;
+  try {
+    user = await data.getUser();
+  } catch {}
+  cleanAuthHash();
+  if (authError) toast(authError, "error");
+  if (!user) return renderLogin();
+  S.user = user;
+  data.onSignOut(() => location.reload());
+  await enterFamily();
+}
+
+function captureJoinCode() {
+  const params = new URLSearchParams(location.search);
+  const code = params.get("join");
+  if (code) {
+    store.set("recipes.joinCode", code.toUpperCase());
+    params.delete("join");
+    const qs = params.toString();
+    history.replaceState(null, "", location.pathname + (qs ? `?${qs}` : "") + location.hash);
+  }
+}
+
+function readAuthErrorFromUrl() {
+  const h = new URLSearchParams(location.hash.slice(1));
+  const q = new URLSearchParams(location.search);
+  const desc = h.get("error_description") || q.get("error_description");
+  if (!desc) return null;
+  return /expired|invalid/i.test(desc) ? "קישור הכניסה פג תוקף או כבר נוצל. בקשו קישור חדש." : desc.replace(/\+/g, " ");
+}
+
+function cleanAuthHash() {
+  if (/access_token|error_description|refresh_token/.test(location.hash) || /error_description/.test(location.search)) {
+    history.replaceState(null, "", location.pathname + "#/");
+  }
+}
+
+function renderNotConfigured() {
+  nav.hidden = true;
+  setScreen(
+    el("div", { class: "welcome" },
+      el("div", { class: "welcome-icon", text: "🍲" }),
+      el("h1", { text: "ספר המתכונים המשפחתי" }),
+      el("p", { text: "האתר בהקמה ועדיין לא חובר למסד הנתונים." }),
+      el("p", { class: "muted", text: "למנהל/ת האתר: מלאו את פרטי Supabase בקובץ config.js (ההוראות ב-README)." })
+    )
+  );
+}
+
+function renderLogin(stage = { step: "email" }) {
+  nav.hidden = true;
+  const box = el("div", { class: "welcome" },
+    el("div", { class: "welcome-icon", text: "🍲" }),
+    el("h1", { text: "ספר המתכונים המשפחתי" }),
+    el("p", { class: "muted", text: "הכניסה לבני המשפחה בלבד." })
+  );
+
+  if (stage.step === "email") {
+    if (S.config.googleSignIn) {
+      const g = el("button", { class: "btn btn-block btn-google", type: "button", text: "כניסה עם Google" });
+      g.addEventListener("click", () => act(g, "מעביר…", () => S.data.signInWithGoogle(location.origin + location.pathname)));
+      box.append(g, el("div", { class: "divider", text: "או" }));
     }
-  }
-  recipes = sortByTitle(await loadPublic());
-}
-
-// Read the latest file, apply the change, write it back (retry if someone saved in between).
-async function commit(change) {
-  for (let attempt = 0; ; attempt++) {
-    const { recipes: remote, sha } = await readRecipes(token);
-    const { next, savedId, message } = applyChange(remote, change);
-    const problems = listErrors(next);
-    if (problems.length) throw new Error(problems.join("\n"));
-    try {
-      await writeRecipes(token, next, sha, message);
-      recipes = sortByTitle(next);
-      return savedId;
-    } catch (err) {
-      if (err instanceof GitHubError && err.status === 409 && attempt < 2) continue;
-      throw err;
-    }
-  }
-}
-
-// ---------- pages ----------
-
-function renderHeader() {
-  if (isOwner()) headerActions.replaceChildren(el("a", { class: "btn btn-primary btn-small", href: "#/new", text: "+ מתכון חדש" }));
-  else headerActions.replaceChildren();
-}
-
-function matches(r, q) {
-  if (!q) return true;
-  const hay = [r.title, r.description, r.from, ...(r.tags || []), ...(r.ingredients || [])].join(" ").toLowerCase();
-  return q.toLowerCase().split(/\s+/).every((w) => hay.includes(w));
-}
-
-function renderList() {
-  document.title = "המתכונים של המשפחה";
-  const list = el("ul", { class: "recipe-list" });
-
-  const fill = () => {
-    const shown = recipes.filter((r) => matches(r, query));
-    list.replaceChildren(
-      ...shown.map((r) =>
-        el("li", {},
-          el("a", { class: "recipe-card", href: `#/recipe/${enc(r.id)}` },
-            el("h2", { dir: "auto", text: r.title }),
-            r.description ? el("p", { class: "muted", dir: "auto", text: r.description }) : null,
-            r.tags?.length ? el("div", { class: "tags" }, r.tags.map((t) => el("span", { class: "tag", text: t }))) : null
-          )
-        )
-      )
+    const form = el("form", { class: "stack", novalidate: true },
+      el("label", { class: "field" },
+        el("span", { text: "כתובת המייל שלך" }),
+        el("input", { type: "email", name: "email", dir: "ltr", autocomplete: "email", inputmode: "email", required: true, value: stage.email || "" })
+      ),
+      el("button", { class: "btn btn-primary btn-block", type: "submit", text: "שלחו לי קוד כניסה" })
     );
-    if (!shown.length) {
-      list.append(el("li", { class: "empty muted", text: recipes.length ? "לא נמצאו מתכונים מתאימים." : "עדיין אין מתכונים." }));
-    }
-  };
-
-  const search = el("input", {
-    class: "search",
-    type: "search",
-    placeholder: recipes.length === 1 ? "חיפוש מתכון…" : `חיפוש מתוך ${recipes.length} מתכונים…`,
-    "aria-label": "חיפוש מתכונים",
-    value: query,
-    oninput: (e) => { query = e.target.value; fill(); },
-  });
-
-  fill();
-  app.replaceChildren(...[takeFlash(), search, list].filter(Boolean));
-}
-
-function renderNotFound() {
-  app.replaceChildren(
-    el("a", { class: "back", href: "#/", text: "→ לכל המתכונים" }),
-    el("p", { class: "empty muted", text: "המתכון לא נמצא." })
-  );
-}
-
-function renderRecipe(id) {
-  const r = findRecipe(id);
-  if (!r) return renderNotFound();
-  document.title = `${r.title} · המתכונים של המשפחה`;
-
-  const meta = [
-    r.servings && `מנות: ${r.servings}`,
-    r.time && `זמן הכנה: ${r.time}`,
-    r.from && `מאת: ${r.from}`,
-  ].filter(Boolean);
-
-  app.replaceChildren(
-    ...[
-      takeFlash(),
-      el("div", { class: "top-row" },
-        el("a", { class: "back", href: "#/", text: "→ לכל המתכונים" }),
-        isOwner() ? el("a", { class: "btn btn-small", href: `#/edit/${enc(r.id)}`, text: "עריכה" }) : null
-      ),
-      el("article", { class: "recipe" },
-        el("h1", { dir: "auto", text: r.title }),
-        r.description ? el("p", { class: "muted", dir: "auto", text: r.description }) : null,
-        meta.length ? el("div", { class: "meta muted" }, meta.map((m) => el("span", { text: m }))) : null,
-        r.tags?.length ? el("div", { class: "tags" }, r.tags.map((t) => el("span", { class: "tag", text: t }))) : null,
-
-        el("section", { class: "section" },
-          el("h2", { text: "מצרכים" }),
-          el("ul", { class: "ingredients" },
-            r.ingredients.map((item) =>
-              el("li", {}, el("label", {}, el("input", { type: "checkbox" }), el("span", { dir: "auto", text: item })))
-            )
-          )
-        ),
-
-        el("section", { class: "section" },
-          el("h2", { text: "אופן ההכנה" }),
-          el("ol", { class: "steps" }, r.steps.map((s) => el("li", { dir: "auto", text: s })))
-        ),
-
-        r.notes
-          ? el("section", { class: "section" }, el("h2", { text: "הערות" }), el("p", { class: "notes", dir: "auto", text: r.notes }))
-          : null
-      ),
-    ].filter(Boolean)
-  );
-  window.scrollTo(0, 0);
-}
-
-function field(name, label, { value = "", multiline = false, rows = 4, hint, required, dir = "auto", type = "text" } = {}) {
-  const id = `f-${name}`;
-  const input = multiline
-    ? el("textarea", { id, name, rows, dir })
-    : el("input", { id, name, type, dir, autocomplete: "off" });
-  input.value = value || "";
-  return el("div", { class: "field" },
-    el("label", { for: id, text: required ? `${label} *` : label }),
-    hint ? el("p", { class: "hint muted", id: `${id}-hint`, text: hint }) : null,
-    input
-  );
-}
-
-function renderForm(existing) {
-  if (!isOwner()) {
-    setFlash("כדי להוסיף מתכונים צריך קודם להיכנס כמנהל.", "error");
-    location.hash = "#/admin";
-    return;
-  }
-  const r = existing || {};
-  document.title = existing ? `עריכת ${r.title}` : "מתכון חדש";
-
-  const form = el("form", { class: "recipe-form", novalidate: true },
-    field("title", "שם המתכון", { value: r.title, required: true }),
-    field("description", "תיאור קצר", { value: r.description }),
-    el("div", { class: "field-row" },
-      field("servings", "מנות", { value: r.servings }),
-      field("time", "זמן הכנה", { value: r.time })
-    ),
-    field("from", "מאת (ממי המתכון)", { value: r.from }),
-    field("ingredients", "מצרכים", { value: (r.ingredients || []).join("\n"), multiline: true, rows: 8, hint: "מצרך אחד בכל שורה", required: true }),
-    field("steps", "אופן ההכנה", { value: (r.steps || []).join("\n"), multiline: true, rows: 10, hint: "שלב אחד בכל שורה", required: true }),
-    field("tags", "תגיות", { value: (r.tags || []).join(", "), hint: "מופרדות בפסיק, למשל: קינוח, חלבי" }),
-    field("notes", "הערות", { value: r.notes, multiline: true, rows: 3 })
-  );
-
-  const errorBox = el("p", { class: "flash flash-error", role: "alert", hidden: true });
-  const saveBtn = el("button", { class: "btn btn-primary", type: "submit", text: existing ? "שמירת שינויים" : "הוספת המתכון" });
-  const cancel = el("a", { class: "btn", href: existing ? `#/recipe/${enc(r.id)}` : "#/", text: "ביטול" });
-  const actions = el("div", { class: "form-actions" }, saveBtn, cancel);
-  const buttons = [saveBtn];
-
-  const showError = (msg) => { errorBox.textContent = msg; errorBox.hidden = false; errorBox.scrollIntoView({ block: "center", behavior: "smooth" }); };
-
-  async function run(change, btn, busyText) {
-    const label = btn.textContent;
-    buttons.forEach((b) => (b.disabled = true));
-    btn.textContent = busyText;
-    errorBox.hidden = true;
-    try {
-      const savedId = await commit(change);
-      setFlash(
-        change.type === "delete"
-          ? "המתכון נמחק. השינוי יגיע לכל המשפחה תוך דקה-שתיים."
-          : "המתכון נשמר! הוא יופיע אצל כל המשפחה תוך דקה-שתיים."
-      );
-      location.hash = savedId ? `#/recipe/${enc(savedId)}` : "#/";
-    } catch (err) {
-      showError(errorMessage(err));
-      buttons.forEach((b) => (b.disabled = false));
-      btn.textContent = label;
-    }
-  }
-
-  if (existing) {
-    let armed = false;
-    const delBtn = el("button", { class: "btn btn-danger", type: "button", text: "מחיקת המתכון" });
-    delBtn.addEventListener("click", () => {
-      if (!armed) {
-        armed = true;
-        delBtn.textContent = "בטוח? לחצו שוב כדי למחוק";
-        return;
-      }
-      run({ type: "delete", id: r.id }, delBtn, "מוחק…");
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const email = form.elements.email.value.trim();
+      if (!/^\S+@\S+\.\S+$/.test(email)) return toast("כתבו כתובת מייל תקינה.", "error");
+      act(form.querySelector("button"), "שולח…", async () => {
+        await S.data.sendEmailCode(email, location.origin + location.pathname);
+        renderLogin({ step: "code", email });
+      });
     });
-    buttons.push(delBtn);
-    actions.append(delBtn);
+    box.append(form, el("p", { class: "muted small", text: "אין צורך בסיסמה: נשלח אליך מייל עם קישור וקוד כניסה." }));
+  } else {
+    const form = el("form", { class: "stack", novalidate: true },
+      el("p", {}, "שלחנו מייל אל ", el("b", { dir: "ltr", text: stage.email }), "."),
+      el("p", { text: "לחצו על הקישור במייל, או הקלידו כאן את הקוד שבו:" }),
+      el("label", { class: "field" },
+        el("span", { text: "קוד מהמייל" }),
+        el("input", { name: "code", dir: "ltr", inputmode: "numeric", autocomplete: "one-time-code", class: "code-input", maxlength: "10" })
+      ),
+      el("button", { class: "btn btn-primary btn-block", type: "submit", text: "כניסה" })
+    );
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const code = form.elements.code.value.replace(/\s/g, "");
+      if (!/^\d{6,10}$/.test(code)) return toast("הקוד הוא מספר בן 6 ספרות לפחות.", "error");
+      act(form.querySelector("button"), "נכנס…", async () => {
+        await S.data.verifyEmailCode(stage.email, code);
+        S.user = await S.data.getUser();
+        await enterFamily();
+      });
+    });
+    const again = el("button", { class: "btn btn-link", type: "button", text: "לא קיבלתי מייל / מייל אחר" });
+    again.addEventListener("click", () => renderLogin({ step: "email", email: stage.email }));
+    box.append(form, again);
   }
+  setScreen(box);
+  box.querySelector("input")?.focus();
+}
 
-  const lines = (s) => s.split("\n").map((x) => x.trim()).filter(Boolean);
-  const val = (n) => form.elements[n].value.trim();
+async function enterFamily() {
+  let status;
+  try {
+    status = await S.data.familyStatus();
+  } catch (e) {
+    if (e instanceof OfflineError && loadCache()) {
+      S.offline = true;
+      return boot();
+    }
+    return renderFatal(e);
+  }
+  if (!status.role) return renderJoin(status.family_exists);
+  try {
+    await refresh();
+  } catch (e) {
+    return renderFatal(e);
+  }
+  boot();
+}
 
+function renderFatal(e) {
+  nav.hidden = true;
+  const retry = el("button", { class: "btn btn-primary", type: "button", text: "נסו שוב", onclick: () => location.reload() });
+  setScreen(el("div", { class: "welcome" }, el("h1", { text: "משהו השתבש" }), el("p", { text: e.message }), retry));
+}
+
+function renderJoin(familyExists) {
+  nav.hidden = true;
+  const savedCode = store.get("recipes.joinCode") || "";
+  const signOut = el("button", { class: "btn btn-link", type: "button", text: "זה לא החשבון שלי — יציאה" });
+  signOut.addEventListener("click", () => S.data.signOut().then(() => location.reload()));
+
+  const nameField = el("label", { class: "field" },
+    el("span", { text: "איך לקרוא לך? *" }),
+    el("span", { class: "hint", text: "השם שבני המשפחה יראו, למשל \"סבתא רחל\"" }),
+    el("input", { name: "name", maxlength: "40", autocomplete: "name", required: true })
+  );
+
+  let form;
+  if (!familyExists) {
+    form = el("form", { class: "stack", novalidate: true },
+      el("h1", { text: "ברוכים הבאים!" }),
+      el("p", { text: "את/ה הראשון/ה כאן. בואו ניצור את ספר המתכונים של המשפחה — תהיו המנהלים שלו ותוכלו להזמין את כולם." }),
+      nameField,
+      el("label", { class: "field" },
+        el("span", { text: "שם המשפחה" }),
+        el("input", { name: "family", maxlength: "60", placeholder: "למשל: משפחת כהן" })
+      ),
+      el("button", { class: "btn btn-primary btn-block", type: "submit", text: "יצירת ספר המתכונים" })
+    );
+  } else {
+    form = el("form", { class: "stack", novalidate: true },
+      el("h1", { text: "הצטרפות למשפחה" }),
+      el("p", { text: "כמעט סיימנו. כתבו את השם שלכם ואת קוד המשפחה שקיבלתם." }),
+      nameField,
+      el("label", { class: "field" },
+        el("span", { text: "קוד המשפחה *" }),
+        el("span", { class: "hint", text: "6 תווים, נמצא בהזמנה שקיבלתם" }),
+        el("input", { name: "code", dir: "ltr", class: "code-input", maxlength: "6", autocapitalize: "characters", value: savedCode })
+      ),
+      el("button", { class: "btn btn-primary btn-block", type: "submit", text: "הצטרפות" })
+    );
+  }
   form.addEventListener("submit", (e) => {
     e.preventDefault();
-    const recipe = { title: val("title"), ingredients: lines(val("ingredients")), steps: lines(val("steps")) };
-    for (const k of ["description", "servings", "time", "from", "notes"]) if (val(k)) recipe[k] = val(k);
-    const tags = val("tags").split(/[,،]/).map((t) => t.trim()).filter(Boolean);
-    if (tags.length) recipe.tags = tags;
-
-    const problems = recipeErrors({ id: "check", ...recipe });
-    if (problems.length) return showError(problems.join(" · "));
-    run(existing ? { type: "edit", id: r.id, recipe } : { type: "add", recipe }, saveBtn, "שומר…");
-  });
-
-  form.append(errorBox, actions);
-  app.replaceChildren(
-    el("a", { class: "back", href: existing ? `#/recipe/${enc(r.id)}` : "#/", text: "→ חזרה" }),
-    el("h1", { class: "page-title", text: existing ? "עריכת מתכון" : "מתכון חדש" }),
-    form
-  );
-  window.scrollTo(0, 0);
-  form.elements.title.focus({ preventScroll: true });
-}
-
-function renderAdmin() {
-  document.title = "כניסת מנהל";
-  const header = [takeFlash(), el("a", { class: "back", href: "#/", text: "→ לכל המתכונים" }), el("h1", { class: "page-title", text: "כניסת מנהל" })];
-
-  if (isOwner()) {
-    const status = el("p", { class: "muted", text: "בודק את המפתח…" });
-    checkToken(token).then(
-      () => { status.textContent = "✓ המפתח תקין. אפשר להוסיף, לערוך ולמחוק מתכונים."; },
-      (err) => { status.textContent = errorMessage(err); status.className = "flash flash-error"; }
-    );
-    const logout = el("button", { class: "btn", type: "button", text: "יציאה ממצב מנהל" });
-    logout.addEventListener("click", async () => {
-      token = "";
-      tokenStore.set("");
-      try { await loadRecipes(); } catch {}
-      setFlash("יצאת ממצב מנהל.");
-      location.hash = "#/";
+    const name = form.elements.name.value.trim();
+    if (!name) return toast("כתבו איך לקרוא לך.", "error");
+    act(form.querySelector("button[type=submit]"), "רגע…", async () => {
+      if (familyExists) {
+        const code = form.elements.code.value.trim().toUpperCase();
+        if (code.length !== 6) throw new Error("קוד המשפחה הוא 6 תווים.");
+        await S.data.joinFamily(code, name);
+      } else {
+        await S.data.createFamily(name, form.elements.family.value.trim());
+      }
+      store.set("recipes.joinCode", null);
+      await enterFamily();
     });
-    app.replaceChildren(...header.filter(Boolean),
-      el("p", { text: "את/ה במצב מנהל בדפדפן הזה." }), status,
-      el("div", { class: "form-actions" }, el("a", { class: "btn btn-primary", href: "#/new", text: "+ מתכון חדש" }), logout)
-    );
-    return;
-  }
-
-  const form = el("form", { class: "recipe-form", novalidate: true },
-    field("token", "מפתח GitHub", { type: "password", dir: "ltr", required: true })
-  );
-  const errorBox = el("p", { class: "flash flash-error", role: "alert", hidden: true });
-  const submit = el("button", { class: "btn btn-primary", type: "submit", text: "כניסה" });
-  form.append(errorBox, el("div", { class: "form-actions" }, submit));
-
-  form.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const value = form.elements.token.value.trim();
-    if (!value) { errorBox.textContent = "הדביקו את המפתח."; errorBox.hidden = false; return; }
-    submit.disabled = true;
-    submit.textContent = "בודק…";
-    errorBox.hidden = true;
-    try {
-      await checkToken(value);
-      token = value;
-      tokenStore.set(value);
-      await loadRecipes();
-      setFlash("נכנסת במצב מנהל. עכשיו אפשר להוסיף מתכונים.");
-      location.hash = "#/";
-    } catch (err) {
-      errorBox.textContent = errorMessage(err);
-      errorBox.hidden = false;
-      submit.disabled = false;
-      submit.textContent = "כניסה";
-    }
   });
-
-  const tokenLink = el("a", { href: "https://github.com/settings/personal-access-tokens/new", target: "_blank", rel: "noopener", text: "יצירת מפתח ב-GitHub" });
-  app.replaceChildren(...header.filter(Boolean),
-    el("p", { text: "רק בעל/ת האתר יכול/ה להוסיף ולערוך מתכונים. הכניסה דורשת מפתח GitHub אישי, שנשמר רק בדפדפן הזה (צריך לעשות את זה פעם אחת בכל מכשיר)." }),
-    el("ol", { class: "how-to" },
-      el("li", {}, "פתחו את ", tokenLink, "."),
-      el("li", { text: "תנו לו שם (למשל \"אתר מתכונים\") ובחרו תוקף." }),
-      el("li", {}, "תחת ", el("b", { dir: "ltr", text: "Repository access" }), " בחרו ", el("b", { dir: "ltr", text: "Only select repositories" }), " ואז ", el("b", { dir: "ltr", text: "Recipes" }), "."),
-      el("li", {}, "תחת ", el("b", { dir: "ltr", text: "Permissions" }), " הוסיפו ", el("b", { dir: "ltr", text: "Contents" }), " ובחרו ", el("b", { dir: "ltr", text: "Read and write" }), "."),
-      el("li", {}, "לחצו ", el("b", { dir: "ltr", text: "Generate token" }), ", העתיקו את המפתח והדביקו אותו כאן.")
-    ),
-    form
-  );
+  setScreen(el("div", { class: "welcome welcome-form" }, form, signOut));
+  form.elements.name.focus();
 }
 
-// ---------- router ----------
+// ================= data & live updates =================
 
-function route() {
-  renderHeader();
-  const h = location.hash;
-  let m;
-  try {
-    if ((m = h.match(/^#\/recipe\/(.+)$/))) return renderRecipe(decodeURIComponent(m[1]));
-    if ((m = h.match(/^#\/edit\/(.+)$/))) {
-      const r = findRecipe(decodeURIComponent(m[1]));
-      return r ? renderForm(r) : renderNotFound();
-    }
-  } catch {
-    return renderNotFound();
-  }
-  if (h === "#/new") return renderForm(null);
-  if (h === "#/admin") return renderAdmin();
-  renderList();
+const cacheKey = () => `recipes.cache.${S.user?.id}`;
+
+function apply(all) {
+  S.family = all.family || { name: "" };
+  S.members = all.members || [];
+  S.categories = all.categories || [];
+  S.recipes = all.recipes || [];
+  S.me = S.members.find((m) => m.user_id === S.user?.id) || null;
 }
 
-async function start() {
+function loadCache() {
+  const c = store.get(cacheKey());
+  if (!c) return false;
+  apply(c);
+  return Boolean(S.me);
+}
+
+async function refresh() {
   try {
-    await loadRecipes();
-  } catch {
-    app.replaceChildren(el("p", { class: "empty muted", text: "לא הצלחנו לטעון את המתכונים. נסו לרענן את הדף." }));
-    return;
+    const all = await S.data.loadAll();
+    apply(all);
+    S.offline = false;
+    store.set(cacheKey(), all);
+  } catch (e) {
+    if (e instanceof OfflineError && loadCache()) S.offline = true;
+    else throw e;
   }
-  window.addEventListener("hashchange", route);
+}
+
+function boot() {
+  if (S.booted) return route();
+  S.booted = true;
+  window.addEventListener("hashchange", () => route());
+
+  let pending;
+  const liveRefresh = () => {
+    clearTimeout(pending);
+    pending = setTimeout(async () => {
+      try {
+        await refresh();
+      } catch {
+        return;
+      }
+      if (!S.me) return renderJoin(true); // removed from the family
+      if (!isEditing()) route({ keepScroll: true });
+    }, 400);
+  };
+  try {
+    S.data.subscribe(liveRefresh);
+  } catch {}
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") liveRefresh(); });
+  window.addEventListener("online", liveRefresh);
+  window.addEventListener("offline", () => { S.offline = true; renderBanner(); });
   route();
 }
 
-start();
+const isEditing = () => /^#\/(new|edit)\b/.test(location.hash) || /^#\/profile/.test(location.hash) && document.activeElement?.matches?.("input, textarea, select");
+
+function renderBanner() {
+  banner.hidden = !S.offline;
+  banner.textContent = S.offline ? "אין חיבור לאינטרנט — מוצגים המתכונים שנשמרו במכשיר." : "";
+}
+
+// ================= router =================
+
+function route({ keepScroll = false } = {}) {
+  const y = window.scrollY;
+  const [path, qs] = location.hash.replace(/^#/, "").split("?");
+  let parts;
+  try {
+    parts = path.split("/").filter(Boolean).map(decodeURIComponent);
+  } catch {
+    parts = [];
+  }
+  const params = new URLSearchParams(qs || "");
+  const page = parts[0] || "home";
+
+  renderBanner();
+  renderNav(page);
+  if (!S.me) return renderJoin(true);
+
+  if (page === "c") renderCategory(Number(parts[1]), params);
+  else if (page === "r") renderRecipe(parts[1]);
+  else if (page === "search") renderSearch(params);
+  else if (page === "new") renderWizard(null);
+  else if (page === "edit") renderWizard(recipeById(parts[1]) || "missing");
+  else if (page === "profile") renderProfile();
+  else renderHome();
+
+  window.scrollTo(0, keepScroll ? y : 0);
+}
+
+function renderNav(page) {
+  nav.hidden = false;
+  const item = (key, href, icon, label, extra = "") =>
+    el("a", { href, class: `nav-item ${extra} ${page === key ? "active" : ""}`, "aria-current": page === key ? "page" : null },
+      el("span", { class: "nav-icon", "aria-hidden": "true", text: icon }), el("span", { text: label }));
+  nav.replaceChildren(
+    ...[
+      item("home", "#/", "🏠", "בית"),
+      item("search", "#/search", "🔍", "חיפוש"),
+      canWrite() ? item("new", "#/new", "＋", "הוספה", "nav-add") : null,
+      item("profile", "#/profile", "👤", "פרופיל"),
+    ].filter(Boolean)
+  );
+}
+
+// ================= home =================
+
+function renderHome() {
+  document.title = "ספר המתכונים המשפחתי";
+  const cats = visibleCategories();
+  const tiles = el("div", { class: "cat-grid" },
+    cats.map((c) => {
+      const n = S.recipes.filter((r) => inCategory(r, c.id)).length;
+      return el("a", { class: "cat-tile", href: `#/c/${c.id}`, style: { "--cat": c.color } },
+        el("span", { class: "cat-icon", "aria-hidden": "true", text: c.icon }),
+        el("span", { class: "cat-name", text: c.name }),
+        el("span", { class: "cat-count", text: n === 0 ? "אין עדיין" : n === 1 ? "מתכון אחד" : `${n} מתכונים` })
+      );
+    })
+  );
+  const recent = sortRecipes(S.recipes, "new").slice(0, 8);
+
+  setScreen(
+    el("div", { class: "home-head" },
+      el("h1", { class: "page-title", text: S.family.name || "ספר המתכונים" }),
+      el("p", { class: "muted", text: `שלום, ${S.me.display_name}` })
+    ),
+    !S.recipes.length && canWrite()
+      ? el("div", { class: "empty-card" },
+          el("p", { text: "עדיין אין מתכונים בספר." }),
+          el("a", { class: "btn btn-primary", href: "#/new", text: "+ הוספת המתכון הראשון" }))
+      : null,
+    recent.length
+      ? el("section", { class: "recent" },
+          el("h2", { class: "section-title", text: "נוספו לאחרונה" }),
+          el("div", { class: "recent-row" }, recent.map((r) => recipeCard(r, { compact: true }))))
+      : null,
+    el("h2", { class: "section-title", text: "קטגוריות" }),
+    tiles
+  );
+}
+
+function recipeCard(r, { compact = false } = {}) {
+  const cat = catById(r.category_id);
+  const time = totalMinutes(r);
+  return el("a", { class: `card ${compact ? "card-compact" : ""}`, href: `#/r/${encodeURIComponent(r.id)}`, style: { "--cat": cat?.color || "var(--accent)" } },
+    el("span", { class: "card-icon", "aria-hidden": "true", text: cat?.icon || "🍽️" }),
+    el("span", { class: "card-body" },
+      el("span", { class: "card-title", dir: "auto", text: r.title }),
+      el("span", { class: "card-meta" }, [memberName(r.created_by), time ? formatMinutes(time) : null].filter(Boolean).join(" · "))
+    )
+  );
+}
+
+// ================= category list =================
+
+function renderCategory(id, params) {
+  const cat = catById(id);
+  if (!cat) return notFound("הקטגוריה לא נמצאה.");
+  document.title = cat.name;
+  const sort = params.get("sort") || "new";
+  const tag = params.get("tag") || "";
+  const view = store.get("recipes.view") || "list";
+
+  const all = S.recipes.filter((r) => inCategory(r, id));
+  const tags = [...new Set(all.flatMap((r) => r.tags || []))].sort((a, b) => a.localeCompare(b, "he"));
+  const shown = sortRecipes(tag ? all.filter((r) => (r.tags || []).includes(tag)) : all, sort);
+  const link = (p) => {
+    const q = new URLSearchParams({ sort, ...(tag ? { tag } : {}), ...p });
+    for (const [k, v] of [...q]) if (!v) q.delete(k);
+    return `#/c/${id}?${q}`;
+  };
+
+  const sortSelect = el("select", { class: "select", "aria-label": "מיון" },
+    [["new", "חדש ביותר"], ["name", "שם (א–ת)"], ["popular", "פופולרי"]].map(([v, t]) => el("option", { value: v, text: t, selected: v === sort }))
+  );
+  sortSelect.addEventListener("change", () => go(link({ sort: sortSelect.value })));
+
+  const viewBtn = el("button", { class: "btn btn-small", type: "button", text: view === "list" ? "▦ רשת" : "☰ רשימה", "aria-label": "החלפת תצוגה" });
+  viewBtn.addEventListener("click", () => { store.set("recipes.view", view === "list" ? "grid" : "list"); route({ keepScroll: true }); });
+
+  setScreen(
+    pageHeader(`${cat.icon} ${cat.name}`, { back: { href: "#/", text: "בית" } }),
+    el("div", { class: "toolbar" },
+      el("span", { class: "muted", text: shown.length === 1 ? "מתכון אחד" : `${shown.length} מתכונים` }),
+      el("div", { class: "toolbar-actions" }, sortSelect, viewBtn)
+    ),
+    tags.length
+      ? el("div", { class: "chips", role: "list" },
+          el("a", { class: `chip ${!tag ? "chip-on" : ""}`, href: link({ tag: "" }), text: "הכול" }),
+          tags.map((t) => el("a", { class: `chip ${t === tag ? "chip-on" : ""}`, href: link({ tag: t === tag ? "" : t }), text: t })))
+      : null,
+    shown.length
+      ? el("div", { class: view === "grid" ? "card-grid" : "card-list" }, shown.map((r) => recipeCard(r)))
+      : el("p", { class: "empty muted", text: all.length ? "אין מתכונים עם התגית הזו." : "אין עדיין מתכונים בקטגוריה הזו." })
+  );
+}
+
+function notFound(text) {
+  setScreen(pageHeader("לא נמצא", { back: { href: "#/", text: "בית" } }), el("p", { class: "empty muted", text }));
+}
+
+// ================= recipe =================
+
+function renderRecipe(id) {
+  const r = recipeById(id);
+  if (!r) return notFound("המתכון לא נמצא. ייתכן שנמחק.");
+  document.title = r.title;
+  if (!S.viewed.has(r.id) && !S.offline) {
+    S.viewed.add(r.id);
+    S.data.bumpView(r.id).catch(() => {});
+  }
+  const cat = catById(r.category_id);
+  const mine = r.created_by === S.user.id && canWrite();
+
+  let actions = null;
+  if (mine) {
+    const confirmBox = el("div", { class: "confirm", hidden: true },
+      el("span", { text: "למחוק את המתכון?" }),
+      el("button", { class: "btn btn-danger btn-small", type: "button", text: "מחיקה" }),
+      el("button", { class: "btn btn-small", type: "button", text: "ביטול" })
+    );
+    const [yes, no] = confirmBox.querySelectorAll("button");
+    no.addEventListener("click", () => (confirmBox.hidden = true));
+    yes.addEventListener("click", () =>
+      act(yes, "מוחק…", async () => {
+        await S.data.deleteRecipe(r.id);
+        S.recipes = S.recipes.filter((x) => x.id !== r.id);
+        toast("המתכון נמחק.");
+        go(cat ? `#/c/${cat.id}` : "#/");
+      })
+    );
+    actions = el("div", { class: "recipe-actions" },
+      el("a", { class: "btn btn-small", href: `#/edit/${encodeURIComponent(r.id)}`, text: "✏️ עריכה" }),
+      el("button", { class: "btn btn-small btn-danger-outline", type: "button", text: "🗑 מחיקה", onclick: () => (confirmBox.hidden = false) }),
+      confirmBox
+    );
+  }
+
+  setScreen(
+    el("a", { class: "back", href: cat ? `#/c/${cat.id}` : "#/", text: `→ ${cat ? cat.name : "בית"}` }),
+    recipeBody(r, { actions })
+  );
+}
+
+// The recipe itself; also used for the wizard's preview.
+function recipeBody(r, { actions = null, preview = false } = {}) {
+  const cats = [catById(r.category_id), catById(r.secondary_category_id)].filter(Boolean);
+  const meta = [
+    r.prep_minutes != null && ["זמן הכנה", formatMinutes(r.prep_minutes)],
+    r.cook_minutes != null && ["זמן בישול", formatMinutes(r.cook_minutes)],
+    r.servings != null && ["מנות", String(r.servings)],
+    r.difficulty && ["רמת קושי", DIFFICULTY[r.difficulty]],
+  ].filter(Boolean);
+  const key = r.id || "preview";
+  const checked = (S.checked[key] ||= new Set());
+  const ingredients = r.ingredients || [];
+  const steps = (r.steps || []).filter((s) => s.text?.trim());
+
+  const tabs = el("div", { class: "tabs", role: "tablist" });
+  const panels = el("div", { class: `panels show-${S.tab}` });
+  for (const [k, label, count] of [["ingredients", "מצרכים", ingredients.filter((i) => i.group == null).length], ["steps", "אופן ההכנה", steps.length]]) {
+    const b = el("button", { class: "tab", type: "button", role: "tab", "aria-selected": String(S.tab === k), text: `${label} (${count})` });
+    b.addEventListener("click", () => {
+      S.tab = k;
+      panels.className = `panels show-${k}`;
+      tabs.querySelectorAll(".tab").forEach((t) => t.setAttribute("aria-selected", String(t === b)));
+    });
+    tabs.append(b);
+  }
+
+  let n = 0;
+  panels.append(
+    el("section", { class: "panel panel-ingredients" },
+      el("h2", { class: "panel-title", text: "מצרכים" }),
+      el("ul", { class: "ingredients" },
+        ingredients.map((i) => {
+          if (i.group != null) return el("li", { class: "ing-group", dir: "auto", text: i.group });
+          const idx = n++;
+          const box = el("input", { type: "checkbox", checked: checked.has(idx) });
+          box.addEventListener("change", () => (box.checked ? checked.add(idx) : checked.delete(idx)));
+          return el("li", {}, el("label", {}, box, el("span", { dir: "auto", text: formatIngredient(i) })));
+        })
+      )
+    ),
+    el("section", { class: "panel panel-steps" },
+      el("h2", { class: "panel-title", text: "אופן ההכנה" }),
+      el("ol", { class: "steps" }, steps.map((s) => el("li", { dir: "auto", text: s.text })))
+    )
+  );
+
+  return el("article", { class: "recipe" },
+    el("div", { class: "page-title-row" }, el("h1", { class: "page-title", dir: "auto", text: r.title || "(ללא שם)" }), actions),
+    cats.length ? el("div", { class: "chips" }, cats.map((c) => el(preview ? "span" : "a", { class: "chip", href: preview ? null : `#/c/${c.id}`, text: `${c.icon} ${c.name}` }))) : null,
+    r.description ? el("p", { class: "description", dir: "auto", text: r.description }) : null,
+    meta.length ? el("dl", { class: "meta" }, meta.map(([k, v]) => el("div", {}, el("dt", { text: k }), el("dd", { text: v })))) : null,
+    el("p", { class: "byline muted" },
+      [r.source ? `מקור: ${r.source}` : null,
+       preview ? `הועלה על ידי ${S.me.display_name}` : `הועלה על ידי ${memberName(r.created_by)} · ${formatDate(r.created_at)}`]
+        .filter(Boolean).join(" · ")
+    ),
+    r.tags?.length ? el("div", { class: "chips" }, r.tags.map((t) => el(preview ? "span" : "a", { class: "chip chip-tag", href: preview ? null : `#/search?tag=${encodeURIComponent(t)}`, text: `#${t}` }))) : null,
+    tabs,
+    panels,
+    r.tips ? el("section", { class: "tips" }, el("h2", { class: "panel-title", text: "טיפים והערות" }), el("p", { dir: "auto", text: r.tips })) : null
+  );
+}
+
+// ================= search =================
+
+function renderSearch(params) {
+  document.title = "חיפוש";
+  if (params.has("tag")) S.search = { q: "", category: "", author: "", tag: params.get("tag") };
+  if (params.has("author")) S.search = { q: "", category: "", tag: "", author: params.get("author") };
+  if (params.toString()) history.replaceState(null, "", "#/search");
+  const f = S.search;
+
+  const results = el("div", { class: "card-list" });
+  const count = el("p", { class: "muted", "aria-live": "polite" });
+  const fill = () => {
+    const shown = sortRecipes(
+      S.recipes.filter((r) =>
+        (!f.category || inCategory(r, Number(f.category))) &&
+        (!f.author || r.created_by === f.author) &&
+        (!f.tag || (r.tags || []).includes(f.tag)) &&
+        matchesQuery(r, f.q, memberName(r.created_by))
+      ),
+      f.q ? "name" : "new"
+    );
+    count.textContent = shown.length ? (shown.length === 1 ? "נמצא מתכון אחד" : `נמצאו ${shown.length} מתכונים`) : "לא נמצאו מתכונים.";
+    results.replaceChildren(...shown.map((r) => recipeCard(r)));
+  };
+
+  const input = el("input", { class: "search-input", type: "search", placeholder: "שם מתכון, מצרך או שם הכותב…", "aria-label": "חיפוש", value: f.q, enterkeyhint: "search" });
+  input.addEventListener("input", () => { f.q = input.value; fill(); });
+
+  const select = (key, label, options) => {
+    const s = el("select", { class: "select", "aria-label": label },
+      el("option", { value: "", text: label }),
+      options.map(([v, t]) => el("option", { value: v, text: t, selected: String(f[key]) === String(v) })));
+    s.addEventListener("change", () => { f[key] = s.value; fill(); });
+    return s;
+  };
+  const authors = [...new Set(S.recipes.map((r) => r.created_by))].map((id) => [id, memberName(id)]).sort((a, b) => a[1].localeCompare(b[1], "he"));
+  const tags = [...new Set(S.recipes.flatMap((r) => r.tags || []))].sort((a, b) => a.localeCompare(b, "he"));
+  const tagChips = el("div", { class: "chips" });
+  const drawTags = () =>
+    tagChips.replaceChildren(...tags.map((t) => {
+      const c = el("button", { type: "button", class: `chip ${f.tag === t ? "chip-on" : ""}`, "aria-pressed": String(f.tag === t), text: `#${t}` });
+      c.addEventListener("click", () => { f.tag = f.tag === t ? "" : t; drawTags(); fill(); });
+      return c;
+    }));
+  drawTags();
+
+  setScreen(
+    el("h1", { class: "page-title", text: "חיפוש" }),
+    input,
+    el("div", { class: "filters" },
+      select("category", "כל הקטגוריות", visibleCategories().map((c) => [c.id, `${c.icon} ${c.name}`])),
+      select("author", "כל הכותבים", authors)
+    ),
+    tags.length ? tagChips : null,
+    count,
+    results
+  );
+  fill();
+  if (!f.tag && !f.author) input.focus({ preventScroll: true });
+}
+
+// ================= add / edit wizard =================
+
+const WIZ_STEPS = ["פרטים", "מצרכים", "הוראות", "תצוגה מקדימה"];
+const STEP_KEYS = ["details", "ingredients", "steps"];
+const DRAFT_KEY = "recipes.draft.new";
+
+function draftFrom(r) {
+  return {
+    title: r?.title || "", category_id: r?.category_id || null, secondary_category_id: r?.secondary_category_id || null,
+    description: r?.description || "", source: r?.source || "",
+    prep_minutes: r?.prep_minutes ?? "", cook_minutes: r?.cook_minutes ?? "", servings: r?.servings ?? "",
+    difficulty: r?.difficulty || "", tagsText: (r?.tags || []).join(", "), tips: r?.tips || "",
+    ingRows: (r?.ingredients || []).map((i) => (i.group != null ? { type: "group", text: i.group } : { type: "item", text: formatIngredient(i) })),
+    stepRows: (r?.steps || []).map((s) => ({ text: s.text, timer: s.timer })),
+  };
+}
+
+function recipeFromDraft(d) {
+  const text = (v) => (String(v || "").trim() || null);
+  return {
+    title: d.title.trim(),
+    category_id: d.category_id ? Number(d.category_id) : null,
+    secondary_category_id: d.secondary_category_id ? Number(d.secondary_category_id) : null,
+    description: text(d.description), source: text(d.source), tips: text(d.tips),
+    prep_minutes: toOptionalInt(d.prep_minutes), cook_minutes: toOptionalInt(d.cook_minutes), servings: toOptionalInt(d.servings),
+    difficulty: d.difficulty || null,
+    tags: parseTags(d.tagsText),
+    ingredients: d.ingRows
+      .map((row) => (row.type === "group" ? (row.text.trim() ? { group: row.text.trim().replace(/:$/, "") } : null) : parseIngredientLine(row.text)))
+      .filter(Boolean),
+    steps: d.stepRows.filter((s) => s.text.trim()).map((s) => (s.timer ? { text: s.text.trim(), timer: s.timer } : { text: s.text.trim() })),
+  };
+}
+
+function renderWizard(existing) {
+  if (!canWrite()) return notFound("אין לך הרשאה להוסיף מתכונים.");
+  if (existing === "missing") return notFound("המתכון לא נמצא.");
+  if (existing && existing.created_by !== S.user.id) return notFound("אפשר לערוך רק מתכונים שהעליתם. מצאתם טעות? ספרו לכותב/ת.");
+
+  const key = existing ? existing.id : "new";
+  if (!S.wiz || S.wiz.key !== key) {
+    const saved = !existing && store.get(DRAFT_KEY);
+    S.wiz = { key, step: 0, d: saved || draftFrom(existing), restored: Boolean(saved) };
+    if (!S.wiz.d.ingRows.length) S.wiz.d.ingRows.push({ type: "item", text: "" });
+    if (!S.wiz.d.stepRows.length) S.wiz.d.stepRows.push({ text: "" });
+  }
+  const w = S.wiz;
+  const d = w.d;
+  const save = () => { if (!existing) store.set(DRAFT_KEY, d); };
+  document.title = existing ? `עריכת ${existing.title}` : "מתכון חדש";
+
+  const errorsBox = el("div", { class: "form-errors", role: "alert", hidden: true });
+  const showErrors = (list) => {
+    errorsBox.replaceChildren(...list.map((t) => el("p", { text: t })));
+    errorsBox.hidden = !list.length;
+    if (list.length) errorsBox.scrollIntoView({ block: "center", behavior: "smooth" });
+  };
+  const stepOk = (i) => i >= 3 || !draftErrors(recipeFromDraft(d))[STEP_KEYS[i]].length;
+  const goStep = (i) => {
+    for (let s = 0; s < Math.min(i, 3); s++) {
+      if (!stepOk(s)) {
+        w.step = s;
+        w.errors = draftErrors(recipeFromDraft(d))[STEP_KEYS[s]];
+        return renderWizard(existing);
+      }
+    }
+    w.step = i;
+    renderWizard(existing);
+    window.scrollTo(0, 0);
+  };
+
+  const progress = el("ol", { class: "wiz-steps" },
+    WIZ_STEPS.map((label, i) =>
+      el("li", { class: i === w.step ? "current" : i < w.step ? "done" : "" },
+        el("button", { type: "button", text: `${i + 1}. ${label}`, onclick: () => goStep(i), "aria-current": i === w.step ? "step" : null })))
+  );
+
+  let body;
+  if (w.step === 0) body = wizardDetails(d, save);
+  else if (w.step === 1) body = wizardIngredients(d, save);
+  else if (w.step === 2) body = wizardSteps(d, save);
+  else body = el("div", { class: "preview" }, el("p", { class: "muted", text: "כך המתכון ייראה לבני המשפחה:" }), recipeBody({ ...recipeFromDraft(d), id: null }, { preview: true }));
+
+  const prev = w.step > 0 ? el("button", { class: "btn", type: "button", text: "→ הקודם", onclick: () => goStep(w.step - 1) }) : null;
+  const next = w.step < 3
+    ? el("button", { class: "btn btn-primary", type: "button", text: "הבא ←", onclick: () => goStep(w.step + 1) })
+    : el("button", { class: "btn btn-primary", type: "button", text: existing ? "שמירת השינויים" : "פרסום המתכון" });
+  if (w.step === 3) {
+    next.addEventListener("click", () => {
+      const recipe = recipeFromDraft(d);
+      const errs = draftErrors(recipe);
+      const bad = STEP_KEYS.findIndex((k) => errs[k].length);
+      if (bad >= 0) return goStep(bad + 1);
+      act(next, "שומר…", async () => {
+        const saved = await S.data.saveRecipe(existing ? { ...recipe, id: existing.id } : recipe);
+        S.recipes = [saved, ...S.recipes.filter((x) => x.id !== saved.id)];
+        store.set(cacheKey(), { family: S.family, members: S.members, categories: S.categories, recipes: S.recipes });
+        if (!existing) store.set(DRAFT_KEY, null);
+        S.wiz = null;
+        toast(existing ? "השינויים נשמרו." : "המתכון פורסם! כל המשפחה כבר יכולה לראות אותו.");
+        go(`#/r/${encodeURIComponent(saved.id)}`);
+      });
+    });
+  }
+
+  let restoreNote = null;
+  if (w.restored) {
+    const fresh = el("button", { class: "btn btn-link", type: "button", text: "להתחיל מחדש" });
+    fresh.addEventListener("click", () => { store.set(DRAFT_KEY, null); S.wiz = null; renderWizard(null); });
+    restoreNote = el("p", { class: "note" }, "המשכנו מהטיוטה שלא נשמרה. ", fresh);
+  }
+
+  const cancelHref = existing ? `#/r/${encodeURIComponent(existing.id)}` : "#/";
+  setScreen(
+    pageHeader(existing ? "עריכת מתכון" : "מתכון חדש", { back: { href: cancelHref, text: "ביטול" } }),
+    restoreNote,
+    progress,
+    errorsBox,
+    body,
+    el("div", { class: "wiz-nav" }, prev, next)
+  );
+  if (w.errors?.length) {
+    showErrors(w.errors);
+    w.errors = null;
+  }
+}
+
+function field(label, input, { hint, required } = {}) {
+  return el("label", { class: "field" },
+    el("span", { text: required ? `${label} *` : label }),
+    hint ? el("span", { class: "hint", text: hint }) : null,
+    input);
+}
+
+function bound(d, key, tag, attrs, save) {
+  const input = el(tag, { ...attrs, value: d[key] ?? "" });
+  input.addEventListener("input", () => { d[key] = input.value; save(); });
+  return input;
+}
+
+function wizardDetails(d, save) {
+  const catOptions = (placeholder) => [el("option", { value: "", text: placeholder }), ...visibleCategories().map((c) => el("option", { value: c.id, text: `${c.icon} ${c.name}` }))];
+  const cat = el("select", { class: "select" }, catOptions("בחרו קטגוריה"));
+  cat.value = d.category_id || "";
+  cat.addEventListener("change", () => { d.category_id = cat.value ? Number(cat.value) : null; save(); });
+  const cat2 = el("select", { class: "select" }, catOptions("ללא"));
+  cat2.value = d.secondary_category_id || "";
+  cat2.addEventListener("change", () => { d.secondary_category_id = cat2.value ? Number(cat2.value) : null; save(); });
+
+  const diff = el("div", { class: "segmented", role: "radiogroup", "aria-label": "רמת קושי" },
+    [["", "לא צוין"], ...Object.entries(DIFFICULTY)].map(([v, t]) => {
+      const b = el("button", { type: "button", role: "radio", "aria-checked": String((d.difficulty || "") === v), text: t });
+      b.addEventListener("click", () => {
+        d.difficulty = v;
+        save();
+        diff.querySelectorAll("button").forEach((x) => x.setAttribute("aria-checked", String(x === b)));
+      });
+      return b;
+    })
+  );
+
+  const sourceList = el("datalist", { id: "source-names" }, S.members.map((m) => el("option", { value: m.display_name })));
+  return el("div", { class: "stack" },
+    field("שם המתכון", bound(d, "title", "input", { maxlength: String(LIMITS.title), dir: "auto", placeholder: "למשל: עוגת הגבינה של סבתא" }, save), { required: true }),
+    el("div", { class: "row-2" },
+      field("קטגוריה", cat, { required: true }),
+      field("קטגוריה נוספת", cat2)),
+    field("תיאור קצר / סיפור", bound(d, "description", "textarea", { rows: "2", dir: "auto", placeholder: "למשל: העוגה של דודה מכל יום הולדת" }, save)),
+    field("מקור המתכון", bound(d, "source", "input", { list: "source-names", maxlength: String(LIMITS.source), dir: "auto", placeholder: "ממי המתכון? למשל: סבתא רחל" }, save)),
+    sourceList,
+    el("div", { class: "row-3" },
+      field("זמן הכנה (דקות)", bound(d, "prep_minutes", "input", { inputmode: "numeric", dir: "ltr" }, save)),
+      field("זמן בישול (דקות)", bound(d, "cook_minutes", "input", { inputmode: "numeric", dir: "ltr" }, save)),
+      field("מספר מנות", bound(d, "servings", "input", { inputmode: "numeric", dir: "ltr" }, save))),
+    el("div", { class: "field" }, el("span", { text: "רמת קושי" }), diff),
+    field("תגיות", bound(d, "tagsText", "input", { dir: "auto", placeholder: "לשבת, לפסח, טבעוני" }, save), { hint: "מופרדות בפסיק" })
+  );
+}
+
+// A list of editable rows with move up/down/delete, plus "paste a whole list".
+function rowsEditor({ rows, multiline, placeholder, addLabel, groupLabel, pasteParse, save }) {
+  const wrap = el("div", { class: "rows-editor" });
+  const draw = (focusIndex) => {
+    const list = el("ol", { class: "rows" });
+    let num = 0;
+    rows.forEach((row, i) => {
+      const isGroup = row.type === "group";
+      const input = el(multiline && !isGroup ? "textarea" : "input", {
+        class: isGroup ? "row-input row-group-input" : "row-input",
+        rows: multiline ? "2" : null, dir: "auto", value: row.text,
+        placeholder: isGroup ? "כותרת קבוצה, למשל: לבצק" : placeholder,
+        "aria-label": isGroup ? "כותרת קבוצה" : `שורה ${num + 1}`,
+      });
+      input.addEventListener("input", () => { row.text = input.value; save(); });
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !multiline) { e.preventDefault(); rows.splice(i + 1, 0, { type: "item", text: "" }); save(); draw(i + 1); }
+      });
+      const move = (delta) => {
+        const j = i + delta;
+        if (j < 0 || j >= rows.length) return;
+        [rows[i], rows[j]] = [rows[j], rows[i]];
+        save();
+        draw(j);
+      };
+      list.append(el("li", { class: isGroup ? "row row-group" : "row" },
+        el("span", { class: "row-num", "aria-hidden": "true", text: isGroup ? "§" : String(++num) }),
+        input,
+        el("span", { class: "row-tools" },
+          el("button", { type: "button", class: "icon-btn", "aria-label": "הזזה למעלה", text: "▲", disabled: i === 0, onclick: () => move(-1) }),
+          el("button", { type: "button", class: "icon-btn", "aria-label": "הזזה למטה", text: "▼", disabled: i === rows.length - 1, onclick: () => move(1) }),
+          el("button", { type: "button", class: "icon-btn icon-del", "aria-label": "מחיקת שורה", text: "✕", onclick: () => { rows.splice(i, 1); save(); draw(Math.min(i, rows.length - 1)); } })
+        )
+      ));
+    });
+
+    const add = el("button", { type: "button", class: "btn btn-small", text: `+ ${addLabel}` });
+    add.addEventListener("click", () => { rows.push({ type: "item", text: "" }); save(); draw(rows.length - 1); });
+    const addGroup = groupLabel ? el("button", { type: "button", class: "btn btn-small", text: `+ ${groupLabel}` }) : null;
+    addGroup?.addEventListener("click", () => { rows.push({ type: "group", text: "" }); save(); draw(rows.length - 1); });
+
+    const pasteArea = el("textarea", { rows: "6", dir: "auto", placeholder: "הדביקו כאן רשימה — כל שורה תהפוך לשורה נפרדת" });
+    const pasteBtn = el("button", { type: "button", class: "btn btn-small btn-primary", text: "הוספה לרשימה" });
+    const paste = el("details", { class: "paste" }, el("summary", { text: "📋 הדבקת רשימה שלמה" }), pasteArea, pasteBtn);
+    pasteBtn.addEventListener("click", () => {
+      const added = pasteParse(pasteArea.value);
+      if (!added.length) return;
+      for (let k = rows.length - 1; k >= 0; k--) if (!rows[k].text.trim()) rows.splice(k, 1);
+      rows.push(...added);
+      save();
+      draw(null);
+      toast(`נוספו ${added.length} שורות.`);
+    });
+
+    wrap.replaceChildren(list, el("div", { class: "row-actions" }, add, addGroup), paste);
+    if (focusIndex != null) list.querySelectorAll(".row-input")[focusIndex]?.focus();
+  };
+  draw(null);
+  return wrap;
+}
+
+function wizardIngredients(d, save) {
+  return el("div", { class: "stack" },
+    el("p", { class: "muted", text: "כל מצרך בשורה, למשל \"2 כוסות קמח\" או \"מלח לפי הטעם\". אפשר לחלק לקבוצות כמו \"לבצק\" ו\"למילוי\"." }),
+    rowsEditor({
+      rows: d.ingRows, multiline: false, placeholder: "למשל: 2 כוסות קמח", addLabel: "מצרך", groupLabel: "כותרת קבוצה", save,
+      pasteParse: (text) => splitLines(text).map((line) => {
+        const p = parseIngredientLine(line);
+        return p?.group != null ? { type: "group", text: p.group } : { type: "item", text: line.replace(/^\s*(?:[-•*·▪●])\s+/, "") };
+      }),
+    })
+  );
+}
+
+function wizardSteps(d, save) {
+  return el("div", { class: "stack" },
+    el("p", { class: "muted", text: "כל שלב בשורה נפרדת. אפשר לשנות סדר עם החיצים." }),
+    rowsEditor({
+      rows: d.stepRows, multiline: true, placeholder: "למשל: מחממים תנור ל-180 מעלות", addLabel: "שלב", save,
+      pasteParse: (text) => parseStepText(text).map((s) => ({ type: "item", text: s.text })),
+    }),
+    field("טיפים והערות", bound(d, "tips", "textarea", { rows: "3", dir: "auto", placeholder: "למשל: אפשר להקפיא" }, save))
+  );
+}
+
+// ================= profile & family =================
+
+function renderProfile() {
+  document.title = "פרופיל ומשפחה";
+  const mine = sortRecipes(S.recipes.filter((r) => r.created_by === S.user.id), "new");
+
+  const nameInput = el("input", { value: S.me.display_name, maxlength: "40", "aria-label": "השם שלי" });
+  const nameBtn = el("button", { class: "btn btn-small", type: "button", text: "שמירה" });
+  nameBtn.addEventListener("click", () => act(nameBtn, "שומר…", async () => {
+    const v = nameInput.value.trim();
+    if (!v) throw new Error("השם לא יכול להיות ריק.");
+    await S.data.updateMyName(S.user.id, v);
+    S.me.display_name = v;
+    toast("השם עודכן.");
+  }));
+
+  const signOut = el("button", { class: "btn btn-block", type: "button", text: "יציאה מהחשבון" });
+  signOut.addEventListener("click", () => act(signOut, "יוצא…", async () => {
+    store.set(cacheKey(), null);
+    await S.data.signOut();
+    location.hash = "";
+    location.reload();
+  }));
+
+  setScreen(
+    el("h1", { class: "page-title", text: "פרופיל ומשפחה" }),
+    el("section", { class: "panel-box" },
+      el("h2", { class: "section-title", text: "הפרטים שלי" }),
+      el("div", { class: "inline-form" }, nameInput, nameBtn),
+      el("p", { class: "muted small" }, el("span", { dir: "ltr", text: S.user.email || "" }), ` · ${ROLE[S.me.role]}`)
+    ),
+    el("section", { class: "panel-box" },
+      el("h2", { class: "section-title", text: `המתכונים שלי (${mine.length})` }),
+      mine.length ? el("div", { class: "card-list" }, mine.map((r) => recipeCard(r))) : el("p", { class: "muted", text: "עדיין לא העליתם מתכונים." })
+    ),
+    membersSection(),
+    isAdmin() ? inviteSection() : null,
+    isAdmin() ? familyNameSection() : null,
+    isAdmin() ? categoriesSection() : null,
+    isAdmin() ? backupSection() : null,
+    signOut
+  );
+}
+
+function membersSection() {
+  const list = el("ul", { class: "member-list" });
+  const sorted = S.members.slice().sort((a, b) => a.display_name.localeCompare(b.display_name, "he"));
+  for (const m of sorted) {
+    const isMe = m.user_id === S.user.id;
+    const count = S.recipes.filter((r) => r.created_by === m.user_id).length;
+    const li = el("li", { class: "member" },
+      el("div", { class: "member-info" },
+        el("a", { class: "member-name", href: `#/search?author=${encodeURIComponent(m.user_id)}`, text: m.display_name + (isMe ? " (את/ה)" : "") }),
+        el("span", { class: "muted small", text: `${ROLE[m.role]} · ${count} מתכונים` })
+      )
+    );
+    if (isAdmin() && !isMe) {
+      const role = el("select", { class: "select select-small", "aria-label": `התפקיד של ${m.display_name}` },
+        Object.entries(ROLE).map(([v, t]) => el("option", { value: v, text: t, selected: v === m.role })));
+      role.addEventListener("change", () => act(role, null, async () => {
+        await S.data.setMemberRole(m.user_id, role.value);
+        m.role = role.value;
+        toast(`התפקיד של ${m.display_name} עודכן.`);
+      }).then(() => { role.value = m.role; }));
+      const confirmBox = el("span", { class: "confirm", hidden: true },
+        el("span", { text: `להסיר את ${m.display_name}?` }),
+        el("button", { class: "btn btn-danger btn-small", type: "button", text: "הסרה" }),
+        el("button", { class: "btn btn-small", type: "button", text: "ביטול" }));
+      const [yes, no] = confirmBox.querySelectorAll("button");
+      no.addEventListener("click", () => (confirmBox.hidden = true));
+      yes.addEventListener("click", () => act(yes, "מסיר…", async () => {
+        await S.data.removeMember(m.user_id);
+        S.members = S.members.filter((x) => x.user_id !== m.user_id);
+        toast(`${m.display_name} הוסר/ה מהמשפחה. המתכונים שלו/ה נשארים.`);
+        route({ keepScroll: true });
+      }));
+      li.append(el("div", { class: "member-tools" }, role,
+        el("button", { class: "btn btn-small btn-danger-outline", type: "button", text: "הסרה", onclick: () => (confirmBox.hidden = false) }),
+        confirmBox));
+    }
+    list.append(li);
+  }
+  return el("section", { class: "panel-box" }, el("h2", { class: "section-title", text: `בני המשפחה (${S.members.length})` }), list);
+}
+
+function inviteLink(code) {
+  return `${location.origin}${location.pathname}?join=${code}`;
+}
+
+function inviteSection() {
+  const codeEl = el("div", { class: "invite-code", dir: "ltr", text: "······" });
+  const linkEl = el("p", { class: "invite-link small", dir: "ltr" });
+  let code = null;
+  const show = (c) => { code = c; codeEl.textContent = c; linkEl.textContent = inviteLink(c); };
+  S.data.inviteCode().then(show, (e) => { codeEl.textContent = "—"; toast(e.message, "error"); });
+
+  const copy = el("button", { class: "btn btn-small", type: "button", text: "📋 העתקת קישור" });
+  copy.addEventListener("click", () => act(copy, null, async () => {
+    if (!code) return;
+    await navigator.clipboard.writeText(inviteLink(code));
+    toast("הקישור הועתק.");
+  }));
+  const wa = el("button", { class: "btn btn-small btn-whatsapp", type: "button", text: "שליחה בוואטסאפ" });
+  wa.addEventListener("click", () => {
+    if (!code) return;
+    const text = `הצטרפו לספר המתכונים של ${S.family.name || "המשפחה"} 🍲\n${inviteLink(code)}\nקוד המשפחה: ${code}`;
+    window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, "_blank", "noopener");
+  });
+
+  const confirmBox = el("span", { class: "confirm", hidden: true },
+    el("span", { text: "קישורים ישנים יפסיקו לעבוד. להחליף?" }),
+    el("button", { class: "btn btn-danger btn-small", type: "button", text: "החלפה" }),
+    el("button", { class: "btn btn-small", type: "button", text: "ביטול" }));
+  const [yes, no] = confirmBox.querySelectorAll("button");
+  no.addEventListener("click", () => (confirmBox.hidden = true));
+  yes.addEventListener("click", () => act(yes, "מחליף…", async () => {
+    show(await S.data.newInviteCode());
+    confirmBox.hidden = true;
+    toast("נוצר קוד חדש.");
+  }));
+
+  return el("section", { class: "panel-box" },
+    el("h2", { class: "section-title", text: "הזמנת בני משפחה" }),
+    el("p", { class: "muted small", text: "שלחו את הקישור (למשל בוואטסאפ). מי שנכנס דרכו מצטרף כחבר/ת משפחה; אפשר לשנות לו תפקיד כאן למעלה." }),
+    codeEl, linkEl,
+    el("div", { class: "row-actions" }, wa, copy,
+      el("button", { class: "btn btn-small btn-link", type: "button", text: "קוד חדש", onclick: () => (confirmBox.hidden = false) })),
+    confirmBox
+  );
+}
+
+function familyNameSection() {
+  const input = el("input", { value: S.family.name, maxlength: "60", "aria-label": "שם המשפחה" });
+  const btn = el("button", { class: "btn btn-small", type: "button", text: "שמירה" });
+  btn.addEventListener("click", () => act(btn, "שומר…", async () => {
+    const v = input.value.trim();
+    if (!v) throw new Error("שם המשפחה לא יכול להיות ריק.");
+    await S.data.renameFamily(v);
+    S.family.name = v;
+    toast("שם המשפחה עודכן.");
+  }));
+  return el("section", { class: "panel-box" }, el("h2", { class: "section-title", text: "שם המשפחה" }), el("div", { class: "inline-form" }, input, btn));
+}
+
+function categoriesSection() {
+  const sorted = S.categories.slice().sort((a, b) => a.sort - b.sort || a.id - b.id);
+  const saveCat = async (c, changes) => {
+    const saved = await S.data.saveCategory({ ...c, ...changes });
+    Object.assign(c, saved);
+  };
+  const list = el("ul", { class: "cat-admin" });
+  sorted.forEach((c, i) => {
+    const icon = el("input", { class: "cat-admin-icon", value: c.icon, maxlength: "4", "aria-label": "אייקון" });
+    const name = el("input", { class: "cat-admin-name", value: c.name, maxlength: "40", "aria-label": "שם הקטגוריה" });
+    const color = el("input", { type: "color", value: c.color, "aria-label": "צבע" });
+    const hidden = el("input", { type: "checkbox", checked: c.hidden });
+    icon.addEventListener("change", () => act(null, null, () => saveCat(c, { icon: icon.value.trim() || "🍽️" })));
+    name.addEventListener("change", () => act(null, null, async () => {
+      if (!name.value.trim()) { name.value = c.name; throw new Error("לקטגוריה חייב להיות שם."); }
+      await saveCat(c, { name: name.value.trim() });
+    }));
+    color.addEventListener("change", () => act(null, null, () => saveCat(c, { color: color.value })));
+    hidden.addEventListener("change", () => act(null, null, () => saveCat(c, { hidden: hidden.checked })));
+
+    const swap = (j) => act(null, null, async () => {
+      const other = sorted[j];
+      if (!other) return;
+      const a = c.sort, b = other.sort === c.sort ? c.sort + (j > i ? 1 : -1) : other.sort;
+      await saveCat(c, { sort: b });
+      await saveCat(other, { sort: a });
+      route({ keepScroll: true });
+    });
+
+    const others = sorted.filter((x) => x.id !== c.id);
+    const replacement = el("select", { class: "select select-small", "aria-label": "להעביר את המתכונים אל" },
+      others.map((x) => el("option", { value: x.id, text: `${x.icon} ${x.name}` })));
+    const n = S.recipes.filter((r) => inCategory(r, c.id)).length;
+    const confirmBox = el("div", { class: "confirm", hidden: true },
+      el("span", { text: n ? `${n} מתכונים יעברו אל:` : "למחוק את הקטגוריה?" }),
+      n ? replacement : null,
+      el("button", { class: "btn btn-danger btn-small", type: "button", text: "מחיקה" }),
+      el("button", { class: "btn btn-small", type: "button", text: "ביטול" }));
+    const [yes, no] = confirmBox.querySelectorAll("button");
+    no.addEventListener("click", () => (confirmBox.hidden = true));
+    yes.addEventListener("click", () => act(yes, "מוחק…", async () => {
+      await S.data.deleteCategory(c.id, Number(replacement.value || others[0]?.id));
+      await refresh();
+      toast("הקטגוריה נמחקה.");
+      route({ keepScroll: true });
+    }));
+
+    list.append(el("li", { class: "cat-admin-row" },
+      el("div", { class: "cat-admin-main" }, icon, name, color,
+        el("label", { class: "small" }, hidden, " מוסתרת")),
+      el("div", { class: "cat-admin-tools" },
+        el("button", { type: "button", class: "icon-btn", "aria-label": "למעלה", text: "▲", disabled: i === 0, onclick: () => swap(i - 1) }),
+        el("button", { type: "button", class: "icon-btn", "aria-label": "למטה", text: "▼", disabled: i === sorted.length - 1, onclick: () => swap(i + 1) }),
+        el("button", { type: "button", class: "icon-btn icon-del", "aria-label": `מחיקת ${c.name}`, text: "🗑", disabled: others.length === 0, onclick: () => (confirmBox.hidden = false) })),
+      confirmBox
+    ));
+  });
+
+  const newIcon = el("input", { class: "cat-admin-icon", placeholder: "🍽️", maxlength: "4", "aria-label": "אייקון" });
+  const newName = el("input", { class: "cat-admin-name", placeholder: "קטגוריה חדשה", maxlength: "40", "aria-label": "שם קטגוריה חדשה" });
+  const addBtn = el("button", { class: "btn btn-small btn-primary", type: "button", text: "הוספה" });
+  addBtn.addEventListener("click", () => act(addBtn, "מוסיף…", async () => {
+    if (!newName.value.trim()) throw new Error("כתבו שם לקטגוריה.");
+    const maxSort = Math.max(0, ...S.categories.map((x) => x.sort));
+    const saved = await S.data.saveCategory({ name: newName.value.trim(), icon: newIcon.value.trim() || "🍽️", color: "#b4532a", sort: maxSort + 1, hidden: false });
+    S.categories.push(saved);
+    toast("הקטגוריה נוספה.");
+    route({ keepScroll: true });
+  }));
+
+  return el("section", { class: "panel-box" },
+    el("h2", { class: "section-title", text: "קטגוריות" }),
+    el("p", { class: "muted small", text: "שינויים נשמרים מיד. קטגוריה מוסתרת לא מופיעה במסך הבית." }),
+    list,
+    el("div", { class: "cat-admin-main cat-admin-new" }, newIcon, newName, addBtn)
+  );
+}
+
+function backupSection() {
+  const btn = el("button", { class: "btn btn-small", type: "button", text: "⬇️ הורדת גיבוי (JSON)" });
+  btn.addEventListener("click", () => {
+    const backup = {
+      exported_at: new Date().toISOString(),
+      family: S.family,
+      categories: S.categories,
+      members: S.members.map(({ user_id, display_name, role }) => ({ user_id, display_name, role })),
+      recipes: S.recipes,
+    };
+    const url = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" }));
+    const a = el("a", { href: url, download: `recipes-backup-${new Date().toISOString().slice(0, 10)}.json` });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+  return el("section", { class: "panel-box" },
+    el("h2", { class: "section-title", text: "גיבוי" }),
+    el("p", { class: "muted small", text: "קובץ עם כל המתכונים, כדי שלא ילכו לאיבוד גם אם משהו יקרה לאתר." }),
+    btn);
+}

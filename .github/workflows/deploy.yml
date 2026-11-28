@@ -12,7 +12,7 @@ permissions:
   id-token: write
 
 concurrency:
-  group: pages
+  group: pages-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -23,14 +23,17 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-      - name: Run tests
+      - name: Logic tests
         run: node scripts/test.mjs
-      - name: Validate recipes
-        run: node scripts/validate.mjs
+      - name: Database rules tests
+        run: PATH="$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -1):$PATH" ./scripts/test-db.sh
+      - name: Browser tests
+        run: CHROME="$(command -v google-chrome || command -v chromium)" node scripts/e2e.mjs
       - name: Collect site files
         run: |
           mkdir _site
-          cp index.html style.css app.js github.js recipe-rules.js recipes.json _site/
+          cp index.html style.css manifest.webmanifest sw.js main.js app.js data.js config.js ingredients.js recipe-rules.js _site/
+          cp -r icons _site/
       - uses: actions/upload-pages-artifact@v3
         if: github.event_name != 'pull_request'
         with:

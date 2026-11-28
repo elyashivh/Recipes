@@ -1,87 +1,82 @@
-// Recipe rules shared by the website (add/edit form) and the deploy check
-// (scripts/validate.mjs), so anything the site saves is guaranteed to deploy.
+// Recipe rules used by the add/edit wizard. The database enforces the same limits.
 
-const TEXT_FIELDS = ["description", "servings", "time", "from", "notes"];
-const isText = (v) => typeof v === "string" && v.trim() !== "";
-const isTextList = (v) => Array.isArray(v) && v.length > 0 && v.every(isText);
+export const DIFFICULTY = { easy: "קל", medium: "בינוני", hard: "מאתגר" };
+export const ROLE = { admin: "מנהל/ת", member: "חבר/ת משפחה", viewer: "צופה" };
+export const LIMITS = { title: 80, description: 1000, source: 80, tips: 4000, tags: 20, ingredients: 200, steps: 100 };
 
-export const ID_PATTERN = /^[\p{L}\p{N}-]+$/u;
+const optInt = (v, min, max) => v == null || (Number.isInteger(v) && v >= min && v <= max);
 
-// "עוגת גבינה של סבתא" -> "עוגת-גבינה-של-סבתא"
-export function slugify(title) {
-  return (
-    String(title)
-      .trim()
-      .toLowerCase()
-      .replace(/\s+/g, "-")
-      .replace(/[^\p{L}\p{N}-]/gu, "")
-      .replace(/-+/g, "-")
-      .replace(/^-|-$/g, "") || "recipe"
-  );
+// Errors for each wizard step: {details: [...], ingredients: [...], steps: [...]}
+export function draftErrors(r) {
+  const details = [];
+  const title = (r.title || "").trim();
+  if (!title) details.push("חסר שם למתכון");
+  else if (title.length > LIMITS.title) details.push(`שם המתכון ארוך מדי (עד ${LIMITS.title} תווים)`);
+  if (!r.category_id) details.push("בחרו קטגוריה");
+  if (r.secondary_category_id && r.secondary_category_id === r.category_id) details.push("הקטגוריה הנוספת זהה לראשית");
+  if ((r.description || "").length > LIMITS.description) details.push("התיאור ארוך מדי");
+  if ((r.source || "").length > LIMITS.source) details.push("המקור ארוך מדי");
+  if (!optInt(r.prep_minutes, 0, 100000)) details.push("זמן ההכנה צריך להיות מספר דקות");
+  if (!optInt(r.cook_minutes, 0, 100000)) details.push("זמן הבישול צריך להיות מספר דקות");
+  if (!optInt(r.servings, 1, 1000)) details.push("מספר המנות צריך להיות מספר שלם");
+  if ((r.tags || []).length > LIMITS.tags) details.push(`עד ${LIMITS.tags} תגיות`);
+  if ((r.tips || "").length > LIMITS.tips) details.push("הטיפים ארוכים מדי");
+
+  const ingredients = [];
+  const items = (r.ingredients || []).filter((i) => i.group == null);
+  if (!items.length) ingredients.push("צריך לפחות מצרך אחד");
+  if ((r.ingredients || []).length > LIMITS.ingredients) ingredients.push("יותר מדי שורות מצרכים");
+
+  const steps = [];
+  if (!(r.steps || []).some((s) => (s.text || "").trim())) steps.push("צריך לפחות שלב הכנה אחד");
+  if ((r.steps || []).length > LIMITS.steps) steps.push("יותר מדי שלבים");
+
+  return { details, ingredients, steps };
 }
 
-export function uniqueId(base, taken) {
-  let id = base;
-  for (let n = 2; taken.has(id); n++) id = `${base}-${n}`;
-  return id;
+export const allErrors = (r) => Object.values(draftErrors(r)).flat();
+
+// "40" -> 40, "" -> null, "abc" -> NaN (caught by draftErrors)
+export function toOptionalInt(v) {
+  const s = String(v ?? "").trim();
+  if (!s) return null;
+  const n = Number(s);
+  return Number.isInteger(n) ? n : NaN;
 }
 
-// Problems with a single recipe (empty list = valid).
-export function recipeErrors(r) {
-  if (typeof r !== "object" || r === null || Array.isArray(r)) return ["מתכון חייב להיות אובייקט { ... }"];
-  const e = [];
-  if (!isText(r.id) || !ID_PATTERN.test(r.id)) e.push('השדה "id" חסר או לא תקין (אותיות, מספרים ומקפים בלבד)');
-  if (!isText(r.title)) e.push("חסר שם למתכון");
-  if (!isTextList(r.ingredients)) e.push("צריך לפחות מצרך אחד");
-  if (!isTextList(r.steps)) e.push("צריך לפחות שלב הכנה אחד");
-  for (const k of TEXT_FIELDS) {
-    if (r[k] != null && typeof r[k] !== "string") e.push(`השדה "${k}" חייב להיות טקסט`);
-  }
-  if (r.tags != null && !(Array.isArray(r.tags) && r.tags.every(isText))) e.push('השדה "tags" חייב להיות רשימה של טקסטים');
-  return e;
+export function parseTags(text) {
+  return [...new Set(String(text).split(/[,،]/).map((t) => t.trim().replace(/^#/, "")).filter(Boolean))];
 }
 
-// Problems with the whole recipes.json list.
-export function listErrors(recipes) {
-  if (!Array.isArray(recipes)) return ["הקובץ חייב להכיל רשימה של מתכונים: [ {...}, {...} ]"];
-  const out = [];
-  const seen = new Set();
-  recipes.forEach((r, i) => {
-    const name = `מתכון ${i + 1}${r && isText(r.title) ? ` ("${r.title}")` : ""}`;
-    for (const msg of recipeErrors(r)) out.push(`${name}: ${msg}`);
-    if (r && isText(r.id)) {
-      if (seen.has(r.id)) out.push(`${name}: המזהה "${r.id}" כבר בשימוש במתכון אחר`);
-      seen.add(r.id);
-    }
-  });
+export function totalMinutes(r) {
+  const t = (r.prep_minutes || 0) + (r.cook_minutes || 0);
+  return t || null;
+}
+
+export function formatMinutes(m) {
+  if (m == null) return "";
+  if (m < 60) return `${m} דק׳`;
+  const h = Math.floor(m / 60);
+  const rest = m % 60;
+  const hours = h === 1 ? "שעה" : h === 2 ? "שעתיים" : `${h} שעות`;
+  return rest ? `${hours} ו-${rest} דק׳` : hours;
+}
+
+// Free-text search over title, ingredients, author, source, tags and description.
+export function matchesQuery(r, q, authorName = "") {
+  const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return true;
+  const hay = [
+    r.title, r.description, r.source, authorName, ...(r.tags || []),
+    ...(r.ingredients || []).map((i) => i.name || i.group || ""),
+  ].join(" ").toLowerCase();
+  return words.every((w) => hay.includes(w));
+}
+
+export function sortRecipes(list, how) {
+  const out = list.slice();
+  if (how === "name") out.sort((a, b) => a.title.localeCompare(b.title, "he"));
+  else if (how === "popular") out.sort((a, b) => (b.view_count || 0) - (a.view_count || 0) || b.created_at.localeCompare(a.created_at));
+  else out.sort((a, b) => b.created_at.localeCompare(a.created_at));
   return out;
-}
-
-// Apply an add/edit/delete to a recipe list without mutating it.
-// change: {type:"add", recipe} | {type:"edit", id, recipe} | {type:"delete", id}
-export function applyChange(list, change) {
-  const next = list.slice();
-  const { id: _ignored, ...fields } = change.recipe || {};
-  if (change.type === "add") {
-    const taken = new Set(next.map((r) => r.id));
-    const recipe = { id: uniqueId(slugify(fields.title), taken), ...fields };
-    next.push(recipe);
-    return { next, savedId: recipe.id, message: `הוספת מתכון: ${recipe.title}` };
-  }
-  if (change.type === "edit") {
-    const recipe = { id: change.id, ...fields };
-    const i = next.findIndex((r) => r.id === change.id);
-    if (i === -1) next.push(recipe);
-    else next[i] = recipe;
-    return { next, savedId: recipe.id, message: `עדכון מתכון: ${recipe.title}` };
-  }
-  if (change.type === "delete") {
-    const gone = next.find((r) => r.id === change.id);
-    return {
-      next: next.filter((r) => r.id !== change.id),
-      savedId: null,
-      message: `מחיקת מתכון: ${gone?.title || change.id}`,
-    };
-  }
-  throw new Error(`Unknown change type: ${change.type}`);
 }

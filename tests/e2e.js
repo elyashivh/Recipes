@@ -71,7 +71,7 @@ const scenarios = {
   async owner() {
     const data = createFakeData();
     const s = data._state;
-    start({ data, config: { googleSignIn: true } });
+    start({ data, config: { googleSignIn: true, emailCodes: true } });
 
     // --- sign in with an email code ---
     await until(() => $("input[name=email]"), "login screen");
@@ -243,6 +243,19 @@ const scenarios = {
     ok(!$(".recipe-actions .confirm").hidden && byText(".confirm", "למחוק את המתכון?"), "asks to confirm");
     click(byText(".confirm .btn-danger", "מחיקה"), "confirm delete");
     await until(() => !s.recipes.some((r) => r.id === id) && location.hash === "#/c/6", "recipe deleted");
+  },
+
+  async linklogin() {
+    const data = createFakeData();
+    start({ data, config: {} });
+    await until(() => $("input[name=email]"), "login screen");
+    ok(!byText("button", "Google"), "no Google button when not enabled");
+    ok(byText("button", "קישור כניסה"), "asks to send a link");
+    type($("input[name=email]"), "mom@example.com");
+    $("form").requestSubmit();
+    await until(() => byText("p", "לחצו על הקישור"), "check-your-email screen");
+    ok(!$("input[name=code]"), "no code box when emails have no code");
+    ok(data._state.sentTo === "mom@example.com", "link requested");
   },
 
   async join() {

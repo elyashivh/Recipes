@@ -26,8 +26,10 @@ notifications, WhatsApp sharing of a recipe, import, shopping list, PDF book, ve
 2. **SQL Editor → New query**: paste all of [`supabase/schema.sql`](supabase/schema.sql) and press **Run**.
 3. **Authentication → URL Configuration**: set **Site URL** to `https://elyashivh.github.io/Recipes/`
    and add the same address under **Redirect URLs**.
-4. **Authentication → Emails → Templates → Magic Link**: add the sign-in code to the message, e.g.
-   `<p>או הקלידו את הקוד: <b>{{ .Token }}</b></p>` (lets people who installed the app sign in by typing the code).
+4. Sign-in emails: on the free plan with Supabase's built-in email, the email templates can't be edited, so the
+   email is Supabase's English "Sign in / Confirm" message with a link (no code). If you later add a free SMTP
+   service (Authentication → SMTP), you can add `{{ .Token }}` to the templates and set `emailCodes: true` in
+   `config.js` to also allow typing a code.
 5. **Project Settings → API**: copy the **Project URL** and the **anon / publishable** key into [`config.js`](config.js).
    Both are safe to publish; the database only lets in signed-in family members.
 6. Open the site and sign in first — you become the family's admin. Then share the invite from **פרופיל**.

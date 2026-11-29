@@ -192,7 +192,7 @@ begin
   end if;
   insert into public.members (user_id, display_name, email, role)
     values (auth.uid(), btrim(p_display_name), auth.jwt() ->> 'email', 'admin');
-  update public.family set name = coalesce(nullif(btrim(p_family_name), ''), name);
+  update public.family set name = coalesce(nullif(btrim(p_family_name), ''), name) where id = 1;
 end $$;
 
 -- Everyone else: joins with the family code (from the invite link or typed in).
@@ -221,7 +221,7 @@ language plpgsql security definer set search_path = public as $$
 declare v text;
 begin
   if public.my_role() is distinct from 'admin' then raise exception 'רק מנהל יכול להחליף את קוד ההזמנה'; end if;
-  update public.family set invite_code = public.gen_invite_code() returning invite_code into v;
+  update public.family set invite_code = public.gen_invite_code() where id = 1 returning invite_code into v;
   return v;
 end $$;
 

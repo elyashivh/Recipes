@@ -23,7 +23,7 @@ const server = createServer(async (req, res) => {
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const port = server.address().port;
 
-const scenarios = process.argv.slice(2).length ? process.argv.slice(2) : ["unconfigured", "owner", "join", "viewer", "offline"];
+const scenarios = process.argv.slice(2).length ? process.argv.slice(2) : ["unconfigured", "linklogin", "owner", "join", "viewer", "offline"];
 let failed = 0;
 for (const s of scenarios) {
   const out = await new Promise((resolve) => {

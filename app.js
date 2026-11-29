@@ -163,7 +163,7 @@ function renderLogin(stage = { step: "email" }) {
         el("span", { text: "כתובת המייל שלך" }),
         el("input", { type: "email", name: "email", dir: "ltr", autocomplete: "email", inputmode: "email", required: true, value: stage.email || "" })
       ),
-      el("button", { class: "btn btn-primary btn-block", type: "submit", text: "שלחו לי קוד כניסה" })
+      el("button", { class: "btn btn-primary btn-block", type: "submit", text: S.config.emailCodes ? "שלחו לי קוד כניסה" : "שלחו לי קישור כניסה" })
     );
     form.addEventListener("submit", (e) => {
       e.preventDefault();
@@ -174,7 +174,19 @@ function renderLogin(stage = { step: "email" }) {
         renderLogin({ step: "code", email });
       });
     });
-    box.append(form, el("p", { class: "muted small", text: "אין צורך בסיסמה: נשלח אליך מייל עם קישור וקוד כניסה." }));
+    box.append(form, el("p", { class: "muted small", text: S.config.emailCodes ? "אין צורך בסיסמה: נשלח אליך מייל עם קישור וקוד כניסה." : "אין צורך בסיסמה: נשלח אליך מייל עם קישור כניסה." }));
+  } else if (!S.config.emailCodes) {
+    const again = el("button", { class: "btn btn-link", type: "button", text: "לא קיבלתי מייל / מייל אחר" });
+    again.addEventListener("click", () => renderLogin({ step: "email", email: stage.email }));
+    box.append(
+      el("div", { class: "stack" },
+        el("div", { class: "welcome-icon", text: "📧" }),
+        el("p", {}, "שלחנו מייל אל ", el("b", { dir: "ltr", text: stage.email }), "."),
+        el("p", { text: "פתחו אותו ולחצו על הקישור (Sign in / Confirm) — הוא יחזיר אותך לכאן, מחובר/ת." }),
+        el("p", { class: "muted small", text: "המייל באנגלית ומגיע מ-Supabase. לא מוצאים? בדקו בתיקיית הספאם." })
+      ),
+      again
+    );
   } else {
     const form = el("form", { class: "stack", novalidate: true },
       el("p", {}, "שלחנו מייל אל ", el("b", { dir: "ltr", text: stage.email }), "."),

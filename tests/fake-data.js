@@ -1,5 +1,5 @@
 // In-memory stand-in for data.js, used by the browser tests. Enforces the same rules as the database.
-import { OfflineError, parseEmailLink } from "../data.js";
+import { OfflineError, parseEmailLink, normalizeLoginName } from "../data.js";
 
 const DEFAULT_CATS = [
   ["עוף ובשר", "🍗", "#c0392b"], ["דגים", "🐟", "#2e86c1"], ["מרקים", "🍲", "#d35400"], ["סלטים", "🥗", "#27ae60"],
@@ -30,6 +30,7 @@ export function createFakeData(opts = {}) {
     seq: 0,
     nextCat: 11,
     notify: null,
+    logins: opts.logins ?? {}, // normalized login name -> {id, password}
   };
   const net = async () => {
     await new Promise((r) => setTimeout(r, 15));
@@ -59,6 +60,35 @@ export function createFakeData(opts = {}) {
       const { tokenHash } = parseEmailLink(link);
       if (tokenHash !== "good-token") throw new Error("הקוד שגוי או שפג תוקפו. בקשו קוד חדש.");
       s.user = { id: `u-${s.sentTo}`, email: s.sentTo };
+    },
+    async signInWithPassword(name, password) {
+      await net();
+      const login = s.logins[normalizeLoginName(name)];
+      if (!login || login.password !== password) throw new Error("השם או הסיסמה שגויים.");
+      s.user = { id: login.id, email: null };
+    },
+    async setMyPassword(password) {
+      await net();
+      const entry = Object.values(s.logins).find((l) => l.id === s.user.id);
+      if (entry) entry.password = password;
+      s.myPassword = password;
+    },
+    async createFamilyUser({ loginName, displayName, password, role }) {
+      await net();
+      admin();
+      const key = normalizeLoginName(loginName);
+      if (s.logins[key]) throw new Error("כבר יש בן משפחה עם שם הכניסה הזה");
+      const id = `u-login-${Object.keys(s.logins).length + 1}`;
+      s.logins[key] = { id, password };
+      s.members.push({ user_id: id, display_name: displayName, login_name: loginName, email: null, role, joined_at: now() });
+      return id;
+    },
+    async setUserPassword(userId, password) {
+      await net();
+      admin();
+      const entry = Object.values(s.logins).find((l) => l.id === userId);
+      if (!entry) throw new Error("אפשר לאפס סיסמה רק למי שנכנס עם שם וסיסמה");
+      entry.password = password;
     },
     async signInWithGoogle() {},
     async signOut() { s.user = null; },
@@ -109,7 +139,12 @@ export function createFakeData(opts = {}) {
 
     async updateMyName(uid, name) { await net(); me().display_name = name; },
     async setMemberRole(uid, role) { await net(); admin(); s.members.find((m) => m.user_id === uid).role = role; },
-    async removeMember(uid) { await net(); admin(); s.members = s.members.filter((m) => m.user_id !== uid); },
+    async removeMember(uid) {
+      await net();
+      admin();
+      s.members = s.members.filter((m) => m.user_id !== uid);
+      for (const [k, l] of Object.entries(s.logins)) if (l.id === uid) delete s.logins[k];
+    },
     async inviteCode() { await net(); admin(); return s.code; },
     async newInviteCode() { await net(); admin(); s.code = "NEW567"; return s.code; },
     async renameFamily(name) { await net(); admin(); s.family.name = name; },

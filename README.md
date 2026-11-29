@@ -4,8 +4,11 @@ A private recipe book for one family: https://elyashivh.github.io/Recipes/
 
 Built to the spec "אפיון אפליקציה: ספר המתכונים המשפחתי", phase 1 (MVP: F1–F3, F5–F8).
 
-- Sign in with an email code/link (or Google). The first person creates the family and becomes its admin;
-  everyone else joins with an invite link or the 6-character family code, and types their name the first time.
+- Relatives sign in with a **name and password** that the admin creates for them (פרופיל → הוספת בן/בת משפחה),
+  so they never need email. The admin can reset passwords and remove people. Behind the scenes each login name maps
+  to a made-up address `u<hash>@family.invalid` that never receives mail.
+- Email sign-in (link, or Google) is also available, mainly for the admin. The first person creates the family and
+  becomes its admin; people can also join with an invite link or the 6-character family code.
 - Roles: **admin** (invites, roles, categories), **member** (adds recipes), **viewer** (reads only).
   Everyone, admins included, edits and deletes only the recipes they uploaded.
 - Recipes have a header (category + optional second category, description, source, times, servings, difficulty, tags),
@@ -23,7 +26,8 @@ notifications, WhatsApp sharing of a recipe, import, shopping list, PDF book, ve
 
 1. Create a free account at https://supabase.com and a **New project** (any name, e.g. `recipes`; pick the
    region closest to you; save the database password somewhere safe).
-2. **SQL Editor → New query**: paste all of [`supabase/schema.sql`](supabase/schema.sql) and press **Run**.
+2. **SQL Editor → New query**: paste all of [`supabase/schema.sql`](supabase/schema.sql) and press **Run**;
+   then do the same with [`supabase/002-family-logins.sql`](supabase/002-family-logins.sql).
 3. **Authentication → URL Configuration**: set **Site URL** to `https://elyashivh.github.io/Recipes/`
    and add the same address under **Redirect URLs**.
 4. Sign-in emails: on the free plan with Supabase's built-in email, the email templates can't be edited, so the

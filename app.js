@@ -153,10 +153,38 @@ function renderLogin(stage = { step: "email" }) {
   );
 
   if (stage.step === "email") {
+    // Main way in: the name and password the family admin created.
+    const pw = el("form", { class: "stack login-form", novalidate: true },
+      el("label", { class: "field" },
+        el("span", { text: "שם" }),
+        el("input", { name: "login", dir: "auto", autocomplete: "username", autocapitalize: "off", required: true })),
+      el("label", { class: "field" },
+        el("span", { text: "סיסמה" }),
+        el("input", { name: "password", type: "password", dir: "ltr", autocomplete: "current-password", required: true })),
+      el("button", { class: "btn btn-primary btn-block", type: "submit", text: "כניסה" })
+    );
+    pw.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const login = pw.elements.login.value.trim();
+      const password = pw.elements.password.value;
+      if (!login || !password) return toast("כתבו שם וסיסמה.", "error");
+      act(pw.querySelector("button"), "נכנס…", async () => {
+        await S.data.signInWithPassword(login, password);
+        S.user = await S.data.getUser();
+        S.data.onSignOut(() => location.reload());
+        await enterFamily();
+      });
+    });
+    box.append(pw, el("p", { class: "muted small", text: "את השם והסיסמה מקבלים ממנהל/ת המשפחה." }));
+
+    // Email sign-in (used by the admin), tucked away.
+    const emailBox = el("details", { class: "paste email-login", open: stage.showEmail || null },
+      el("summary", { text: "כניסה עם מייל" }));
+    box.append(emailBox);
     if (S.config.googleSignIn) {
       const g = el("button", { class: "btn btn-block btn-google", type: "button", text: "כניסה עם Google" });
       g.addEventListener("click", () => act(g, "מעביר…", () => S.data.signInWithGoogle(location.origin + location.pathname)));
-      box.append(g, el("div", { class: "divider", text: "או" }));
+      emailBox.append(g, el("div", { class: "divider", text: "או" }));
     }
     const form = el("form", { class: "stack", novalidate: true },
       el("label", { class: "field" },
@@ -184,11 +212,11 @@ function renderLogin(stage = { step: "email" }) {
         renderLogin({ step: "code", email });
       });
     });
-    box.append(form, el("p", { class: "muted small", text: S.config.emailCodes ? "אין צורך בסיסמה: נשלח אליך מייל עם קישור וקוד כניסה." : "אין צורך בסיסמה: נשלח אליך מייל עם קישור כניסה." }));
-    if (paste) box.append(paste);
+    emailBox.append(form, el("p", { class: "muted small", text: S.config.emailCodes ? "נשלח אליך מייל עם קישור וקוד כניסה." : "נשלח אליך מייל עם קישור כניסה." }));
+    if (paste) emailBox.append(paste);
   } else if (!S.config.emailCodes) {
     const again = el("button", { class: "btn btn-link", type: "button", text: "לא קיבלתי מייל / מייל אחר" });
-    again.addEventListener("click", () => renderLogin({ step: "email", email: stage.email }));
+    again.addEventListener("click", () => renderLogin({ step: "email", email: stage.email, showEmail: true }));
     box.append(
       el("div", { class: "stack" },
         el("div", { class: "welcome-icon", text: "📧" }),
@@ -222,7 +250,7 @@ function renderLogin(stage = { step: "email" }) {
       });
     });
     const again = el("button", { class: "btn btn-link", type: "button", text: "לא קיבלתי מייל / מייל אחר" });
-    again.addEventListener("click", () => renderLogin({ step: "email", email: stage.email }));
+    again.addEventListener("click", () => renderLogin({ step: "email", email: stage.email, showEmail: true }));
     box.append(form, again);
   }
   setScreen(box);
@@ -1004,12 +1032,16 @@ function renderProfile() {
     el("section", { class: "panel-box" },
       el("h2", { class: "section-title", text: "הפרטים שלי" }),
       el("div", { class: "inline-form" }, nameInput, nameBtn),
-      el("p", { class: "muted small" }, el("span", { dir: "ltr", text: S.user.email || "" }), ` · ${ROLE[S.me.role]}`)
+      el("p", { class: "muted small" },
+        S.me.login_name ? `שם כניסה: ${S.me.login_name}` : el("span", { dir: "ltr", text: S.user.email || "" }),
+        ` · ${ROLE[S.me.role]}`),
+      myPasswordForm()
     ),
     el("section", { class: "panel-box" },
       el("h2", { class: "section-title", text: `המתכונים שלי (${mine.length})` }),
       mine.length ? el("div", { class: "card-list" }, mine.map((r) => recipeCard(r))) : el("p", { class: "muted", text: "עדיין לא העליתם מתכונים." })
     ),
+    isAdmin() ? addMemberSection() : null,
     membersSection(),
     isAdmin() ? inviteSection() : null,
     isAdmin() ? familyNameSection() : null,
@@ -1017,6 +1049,86 @@ function renderProfile() {
     isAdmin() ? backupSection() : null,
     signOut
   );
+}
+
+const siteLink = () => location.origin + location.pathname;
+
+// Easy-to-type password: 8 lowercase letters/digits without look-alikes.
+function makePassword() {
+  const chars = "abcdefghjkmnpqrstuvwxyz23456789";
+  const bytes = crypto.getRandomValues(new Uint8Array(8));
+  return [...bytes].map((b) => chars[b % chars.length]).join("");
+}
+
+function loginDetailsText(name, password) {
+  return `כניסה לספר המתכונים של ${S.family.name || "המשפחה"} 🍲\n${siteLink()}\nשם: ${name}\nסיסמה: ${password}`;
+}
+
+// Shows a member's sign-in details once, with WhatsApp / copy buttons.
+function loginDetailsCard(name, password) {
+  const wa = el("button", { class: "btn btn-small btn-whatsapp", type: "button", text: "שליחה בוואטסאפ" });
+  wa.addEventListener("click", () => window.open(`https://wa.me/?text=${encodeURIComponent(loginDetailsText(name, password))}`, "_blank", "noopener"));
+  const copy = el("button", { class: "btn btn-small", type: "button", text: "📋 העתקה" });
+  copy.addEventListener("click", () => act(copy, null, async () => {
+    await navigator.clipboard.writeText(loginDetailsText(name, password));
+    toast("הפרטים הועתקו.");
+  }));
+  return el("div", { class: "login-card", role: "status" },
+    el("p", { class: "login-card-title", text: `פרטי הכניסה של ${name}:` }),
+    el("dl", { class: "login-card-details" },
+      el("div", {}, el("dt", { text: "שם" }), el("dd", { dir: "auto", text: name })),
+      el("div", {}, el("dt", { text: "סיסמה" }), el("dd", { dir: "ltr", class: "mono", text: password }))),
+    el("p", { class: "muted small", text: "שלחו לו/לה את הפרטים. הסיסמה לא תוצג שוב (אפשר לקבוע חדשה בכל זמן)." }),
+    el("div", { class: "row-actions" }, wa, copy));
+}
+
+function myPasswordForm() {
+  const input = el("input", { type: "password", autocomplete: "new-password", dir: "ltr", "aria-label": "סיסמה חדשה", placeholder: "סיסמה חדשה (6 תווים לפחות)" });
+  const btn = el("button", { class: "btn btn-small", type: "button", text: "שמירה" });
+  btn.addEventListener("click", () => act(btn, "שומר…", async () => {
+    if (input.value.length < 6) throw new Error("הסיסמה צריכה להיות לפחות 6 תווים.");
+    await S.data.setMyPassword(input.value);
+    input.value = "";
+    toast(S.me.login_name ? "הסיסמה הוחלפה." : "הסיסמה נשמרה. אפשר להיכנס עם המייל והסיסמה.");
+  }));
+  return el("details", { class: "paste" },
+    el("summary", { text: S.me.login_name ? "החלפת סיסמה" : "קביעת סיסמה (כדי להיכנס בלי מייל)" }),
+    el("div", { class: "inline-form" }, input, btn));
+}
+
+function addMemberSection() {
+  const result = el("div");
+  const name = el("input", { name: "name", maxlength: "30", dir: "auto", autocomplete: "off" });
+  const password = el("input", { name: "password", dir: "ltr", autocomplete: "off", value: makePassword() });
+  const role = el("select", { class: "select", name: "role" },
+    [["member", "חבר/ת משפחה — מוסיף/ה מתכונים"], ["viewer", "צופה — רק קורא/ת"], ["admin", "מנהל/ת"]]
+      .map(([v, t]) => el("option", { value: v, text: t })));
+  const btn = el("button", { class: "btn btn-primary", type: "submit", text: "הוספה" });
+  const form = el("form", { class: "stack", novalidate: true },
+    field("שם", name, { required: true, hint: "השם שבני המשפחה יראו — ואיתו הוא/היא גם נכנס/ת, למשל \"סבתא רחל\"" }),
+    field("סיסמה", password, { required: true, hint: "יצרנו סיסמה פשוטה; אפשר לשנות" }),
+    field("תפקיד", role),
+    btn);
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const n = name.value.trim().replace(/\s+/g, " ");
+    const p = password.value;
+    if (!n) return toast("כתבו שם.", "error");
+    if (p.length < 6) return toast("הסיסמה צריכה להיות לפחות 6 תווים.", "error");
+    act(btn, "מוסיף…", async () => {
+      await S.data.createFamilyUser({ loginName: n, displayName: n, password: p, role: role.value });
+      await refresh();
+      route({ keepScroll: true });
+      // route() rebuilt the page; show the details in the new section
+      document.querySelector(".add-member-result")?.replaceChildren(loginDetailsCard(n, p));
+      toast(`${n} נוסף/ה למשפחה.`);
+    });
+  });
+  return el("section", { class: "panel-box" },
+    el("h2", { class: "section-title", text: "הוספת בן/בת משפחה" }),
+    el("p", { class: "muted small", text: "יוצרים לו/לה שם וסיסמה, ושולחים את הפרטים. בלי מייל ובלי הרשמה." }),
+    el("div", { class: "add-member-result" }, result),
+    form);
 }
 
 function membersSection() {
@@ -1028,7 +1140,7 @@ function membersSection() {
     const li = el("li", { class: "member" },
       el("div", { class: "member-info" },
         el("a", { class: "member-name", href: `#/search?author=${encodeURIComponent(m.user_id)}`, text: m.display_name + (isMe ? " (את/ה)" : "") }),
-        el("span", { class: "muted small", text: `${ROLE[m.role]} · ${count} מתכונים` })
+        el("span", { class: "muted small", text: `${ROLE[m.role]} · ${count} מתכונים${m.login_name ? ` · כניסה בשם "${m.login_name}"` : ""}` })
       )
     );
     if (isAdmin() && !isMe) {
@@ -1051,9 +1163,24 @@ function membersSection() {
         toast(`${m.display_name} הוסר/ה מהמשפחה. המתכונים שלו/ה נשארים.`);
         route({ keepScroll: true });
       }));
-      li.append(el("div", { class: "member-tools" }, role,
+      let reset = null;
+      if (m.login_name) {
+        const pwInput = el("input", { dir: "ltr", autocomplete: "off", value: makePassword(), "aria-label": `סיסמה חדשה ל${m.display_name}` });
+        const save = el("button", { class: "btn btn-small btn-primary", type: "button", text: "שמירה" });
+        const out = el("div");
+        const box = el("div", { class: "reset-box", hidden: true }, el("div", { class: "inline-form" }, pwInput, save), out);
+        save.addEventListener("click", () => act(save, "שומר…", async () => {
+          if (pwInput.value.length < 6) throw new Error("הסיסמה צריכה להיות לפחות 6 תווים.");
+          await S.data.setUserPassword(m.user_id, pwInput.value);
+          out.replaceChildren(loginDetailsCard(m.login_name, pwInput.value));
+          toast(`נקבעה סיסמה חדשה ל${m.display_name}.`);
+        }));
+        reset = [el("button", { class: "btn btn-small", type: "button", text: "🔑 סיסמה חדשה", onclick: () => (box.hidden = !box.hidden) }), box];
+      }
+      li.append(el("div", { class: "member-tools" }, role, reset?.[0],
         el("button", { class: "btn btn-small btn-danger-outline", type: "button", text: "הסרה", onclick: () => (confirmBox.hidden = false) }),
         confirmBox));
+      if (reset) li.append(reset[1]);
     }
     list.append(li);
   }

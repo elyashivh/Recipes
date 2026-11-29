@@ -1,5 +1,5 @@
 // In-memory stand-in for data.js, used by the browser tests. Enforces the same rules as the database.
-import { OfflineError } from "../data.js";
+import { OfflineError, parseEmailLink } from "../data.js";
 
 const DEFAULT_CATS = [
   ["עוף ובשר", "🍗", "#c0392b"], ["דגים", "🐟", "#2e86c1"], ["מרקים", "🍲", "#d35400"], ["סלטים", "🥗", "#27ae60"],
@@ -49,6 +49,12 @@ export function createFakeData(opts = {}) {
       await net();
       if (token !== "123456") throw new Error("הקוד שגוי או שפג תוקפו. בקשו קוד חדש.");
       s.user = { id: `u-${email}`, email };
+    },
+    async verifyEmailLink(link) {
+      await net();
+      const { tokenHash } = parseEmailLink(link);
+      if (tokenHash !== "good-token") throw new Error("הקוד שגוי או שפג תוקפו. בקשו קוד חדש.");
+      s.user = { id: `u-${s.sentTo}`, email: s.sentTo };
     },
     async signInWithGoogle() {},
     async signOut() { s.user = null; },

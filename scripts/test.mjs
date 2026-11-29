@@ -97,6 +97,18 @@ test("search and sort", () => {
   assert.deepEqual(sortRecipes(list, "popular").map((x) => x.title), ["א", "ב", "ג"]);
 });
 
+test("email link parsing", async () => {
+  const { parseEmailLink } = await import("../data.js");
+  assert.deepEqual(
+    parseEmailLink(" https://abc.supabase.co/auth/v1/verify?token=pkce_123&type=magiclink&redirect_to=https://e.x/ "),
+    { tokenHash: "pkce_123", type: "magiclink" }
+  );
+  assert.equal(parseEmailLink("Confirm your mail: https://abc.supabase.co/auth/v1/verify?token=t1&type=signup").type, "signup");
+  assert.throws(() => parseEmailLink("hello"));
+  assert.throws(() => parseEmailLink("https://abc.supabase.co/auth/v1/verify?type=magiclink"));
+  assert.throws(() => parseEmailLink("https://abc.supabase.co/auth/v1/verify?token=t&type=recovery"));
+});
+
 let failed = 0;
 for (const [name, fn] of tests) {
   try {

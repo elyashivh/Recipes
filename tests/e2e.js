@@ -251,6 +251,16 @@ const scenarios = {
     await until(() => $("input[name=email]"), "login screen");
     ok(!byText("button", "Google"), "no Google button when not enabled");
     ok(byText("button", "קישור כניסה"), "asks to send a link");
+    ok($(".paste-link") && !$(".paste-link").open, "paste-link option always offered (closed)");
+
+    // hitting the hourly email limit opens the paste option
+    data._state.rateLimited = true;
+    type($("input[name=email]"), "mom@example.com");
+    $("form").requestSubmit();
+    await until(() => toastText().includes("יותר מדי מיילים"), "rate-limit message");
+    ok($(".paste-link").open, "paste-link opened after rate limit");
+    data._state.rateLimited = false;
+
     type($("input[name=email]"), "mom@example.com");
     $("form").requestSubmit();
     await until(() => byText("p", "לחצו על הקישור"), "check-your-email screen");

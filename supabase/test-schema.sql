@@ -8,7 +8,19 @@
 create role anon nologin;
 create role authenticated nologin;
 create schema auth;
-create table auth.users (id uuid primary key, email text);
+create schema extensions;
+create extension pgcrypto schema extensions;
+create table auth.users (
+  id uuid primary key, email text, instance_id uuid, aud text, role text, encrypted_password text,
+  email_confirmed_at timestamptz, raw_app_meta_data jsonb, raw_user_meta_data jsonb,
+  created_at timestamptz, updated_at timestamptz,
+  confirmation_token text, email_change text, email_change_token_new text, recovery_token text
+);
+create table auth.identities (
+  id uuid primary key default gen_random_uuid(), provider_id text not null,
+  user_id uuid not null references auth.users (id) on delete cascade, identity_data jsonb not null,
+  provider text not null, last_sign_in_at timestamptz, created_at timestamptz, updated_at timestamptz
+);
 create function auth.uid() returns uuid language sql stable as
   $$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
 create function auth.jwt() returns jsonb language sql stable as
@@ -17,13 +29,14 @@ grant usage on schema auth to anon, authenticated;
 grant usage on schema public to anon, authenticated;
 grant execute on all functions in schema auth to anon, authenticated;
 
-insert into auth.users values
+insert into auth.users (id, email) values
   ('00000000-0000-0000-0000-00000000000a', 'admin@example.com'),
   ('00000000-0000-0000-0000-00000000000b', 'bob@example.com'),
   ('00000000-0000-0000-0000-00000000000c', 'carol@example.com'),
   ('00000000-0000-0000-0000-00000000000d', 'stranger@example.com');
 
 \ir schema.sql
+\ir 002-family-logins.sql
 
 -- helper: act as a user
 create function pg_temp.as_user(u text) returns void language sql as $$
@@ -130,6 +143,33 @@ select pg_temp.fails($$ select public.delete_category(7, 7) $$, 'delete needs a 
 select public.delete_category(7, 6);
 select pg_temp.ok((select category_id from public.recipes limit 1) = 6, 'recipes moved to replacement category');
 select pg_temp.ok((select count(*) from public.categories where id = 7) = 0, 'category deleted');
+
+-- ---- 5b. name-and-password family logins ----
+select pg_temp.as_user('b');
+select pg_temp.fails($$ select public.create_family_user('u' || repeat('a', 32) || '@family.invalid', 'סבא', 'סבא', 'secret1', 'member') $$, 'member cannot create logins');
+select pg_temp.fails($$ select public._create_login('x@family.invalid', 'secret1') $$, 'internal account function not callable');
+select pg_temp.as_user('a');
+select pg_temp.fails($$ select public.create_family_user('grandpa@gmail.com', 'סבא', 'סבא', 'secret1', 'member') $$, 'only internal addresses accepted');
+select pg_temp.fails($$ select public.create_family_user('u' || repeat('a', 32) || '@family.invalid', 'סבא', 'סבא', '123', 'member') $$, 'password needs 6+ characters');
+select set_config('test.grandpa', public.create_family_user('u' || repeat('a', 32) || '@family.invalid', 'סבא', 'סבא יוסף', 'secret1', 'viewer')::text, false);
+reset role;
+select pg_temp.ok((select encrypted_password = extensions.crypt('secret1', encrypted_password) from auth.users where id = current_setting('test.grandpa')::uuid), 'account created with hashed password');
+select pg_temp.ok((select count(*) from auth.identities where user_id = current_setting('test.grandpa')::uuid) = 1, 'sign-in identity created');
+set role authenticated;
+select pg_temp.ok((select role from public.members where login_name = 'סבא') = 'viewer' and (select display_name from public.members where login_name = 'סבא') = 'סבא יוסף', 'member row with role and names');
+select pg_temp.fails($$ select public.create_family_user('u' || repeat('b', 32) || '@family.invalid', 'סבא', 'אחר', 'secret1', 'member') $$, 'login names are unique');
+select public.set_family_user_password(current_setting('test.grandpa')::uuid, 'newpass9');
+reset role;
+select pg_temp.ok((select encrypted_password = extensions.crypt('newpass9', encrypted_password) from auth.users where id = current_setting('test.grandpa')::uuid), 'admin reset the password');
+set role authenticated;
+select pg_temp.as_user('a');
+select pg_temp.fails($$ select public.set_family_user_password('00000000-0000-0000-0000-00000000000b', 'newpass9') $$, 'cannot reset passwords of email accounts');
+select pg_temp.fails($$ select public.remove_member(auth.uid()) $$, 'admin cannot remove self');
+select public.remove_member(current_setting('test.grandpa')::uuid);
+reset role;
+select pg_temp.ok(not exists (select 1 from auth.users where id = current_setting('test.grandpa')::uuid), 'removing a name login deletes the account');
+set role authenticated;
+select pg_temp.as_user('a');
 
 -- ---- 6. signed-out visitors ----
 reset role;

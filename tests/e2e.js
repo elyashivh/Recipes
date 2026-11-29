@@ -77,10 +77,10 @@ const scenarios = {
     await until(() => $("input[name=email]"), "login screen");
     ok(byText("button", "Google"), "Google button shown when enabled");
     type($("input[name=email]"), "not-an-email");
-    $("form").requestSubmit();
+    $("input[name=email]").form.requestSubmit();
     await until(() => toastText().includes("מייל תקינה"), "invalid email rejected");
     type($("input[name=email]"), "dad@example.com");
-    $("form").requestSubmit();
+    $("input[name=email]").form.requestSubmit();
     await until(() => $("input[name=code]"), "code screen");
     ok(s.sentTo === "dad@example.com", "email code requested");
     type($("input[name=code]"), "000000");
@@ -256,13 +256,13 @@ const scenarios = {
     // hitting the hourly email limit opens the paste option
     data._state.rateLimited = true;
     type($("input[name=email]"), "mom@example.com");
-    $("form").requestSubmit();
+    $("input[name=email]").form.requestSubmit();
     await until(() => toastText().includes("יותר מדי מיילים"), "rate-limit message");
     ok($(".paste-link").open, "paste-link opened after rate limit");
     data._state.rateLimited = false;
 
     type($("input[name=email]"), "mom@example.com");
-    $("form").requestSubmit();
+    $("input[name=email]").form.requestSubmit();
     await until(() => byText("p", "לחצו על הקישור"), "check-your-email screen");
     ok(!$("input[name=code]"), "no code box when emails have no code");
     ok(data._state.sentTo === "mom@example.com", "link requested");
@@ -279,6 +279,84 @@ const scenarios = {
     $(".paste-link form").requestSubmit();
     await until(() => byText("h1", "ברוכים הבאים"), "pasted link signs in");
     ok(data._state.user?.email === "mom@example.com", "signed in with pasted link");
+  },
+
+  async passwordlogin() {
+    const data = createFakeData({
+      members: [{ user_id: "u-savta", display_name: "סבתא רחל", login_name: "סבתא רחל", role: "member", email: null, joined_at: "2026-10-01T00:00:00Z" }],
+      recipes: [structuredClone(grandmaRecipe)],
+      logins: { "סבתא רחל": { id: "u-savta", password: "abc123" } },
+    });
+    start({ data, config: {} });
+    await until(() => $("input[name=login]"), "name + password login first");
+    ok($(".email-login") && !$(".email-login").open, "email sign-in tucked away");
+    $("input[name=login]").form.requestSubmit();
+    await until(() => toastText().includes("כתבו שם וסיסמה"), "empty login refused");
+    type($("input[name=login]"), "סבתא רחל");
+    type($("input[name=password]"), "wrong1");
+    $("input[name=login]").form.requestSubmit();
+    await until(() => toastText().includes("השם או הסיסמה שגויים"), "wrong password refused");
+    type($("input[name=login]"), "  סבתא   רחל ");
+    type($("input[name=password]"), "abc123");
+    $("input[name=login]").form.requestSubmit();
+    await until(() => $$(".cat-tile").length === 10, "signed in with name + password");
+    ok(byText(".home-head", "סבתא רחל"), "greeted by name");
+    await go("#/profile", () => byText("h2", "הפרטים שלי"), "profile");
+    ok(byText(".panel-box p", "שם כניסה: סבתא רחל"), "shows login name");
+    ok(!byText("h2", "הוספת בן/בת משפחה"), "members can't add people");
+    const mine = byText("details summary", "החלפת סיסמה").parentElement;
+    mine.open = true;
+    type(mine.querySelector("input"), "newpass1");
+    click(byText("button", "שמירה") && mine.querySelector("button"), "save password");
+    await until(() => data._state.logins["סבתא רחל"].password === "newpass1", "changed own password");
+  },
+
+  async addmember() {
+    const me = { user_id: "u-me", display_name: "אבא", email: "me@example.com", role: "admin", joined_at: "2026-10-01T00:00:00Z" };
+    const data = createFakeData({ user: { id: "u-me", email: "me@example.com" }, members: [me] });
+    const s = data._state;
+    start({ data, config: {} });
+    await until(() => $$(".cat-tile").length === 10, "admin home");
+    await go("#/profile", () => byText("h2", "הוספת בן/בת משפחה"), "add-member section");
+    const form = $("input[name=role], select[name=role]").form;
+    ok(form.elements.password.value.length === 8, "password suggested");
+    form.requestSubmit();
+    await until(() => toastText().includes("כתבו שם"), "name required");
+    type(form.elements.name, "סבא  יוסף");
+    form.elements.password.value = "123";
+    form.requestSubmit();
+    await until(() => toastText().includes("6 תווים"), "short password refused");
+    type(form.elements.password, "family7");
+    form.elements.role.value = "viewer";
+    form.requestSubmit();
+    await until(() => $(".login-card"), "login details shown");
+    ok($(".login-card").textContent.includes("סבא יוסף") && $(".login-card").textContent.includes("family7"), "card has name and password");
+    ok(byText(".login-card button", "וואטסאפ"), "WhatsApp send button");
+    const m = s.members.find((x) => x.login_name === "סבא יוסף");
+    ok(m && m.role === "viewer" && s.logins["סבא יוסף"].password === "family7", "member created as viewer");
+    const row = byText(".member", "סבא יוסף");
+    ok(row.textContent.includes('כניסה בשם "סבא יוסף"'), "members list shows login name");
+    ok(!$(".member-list").textContent.includes("undefined"), "no stray text in members list");
+
+    // duplicate name
+    const form2 = $("select[name=role]").form;
+    type(form2.elements.name, "סבא יוסף");
+    form2.requestSubmit();
+    await until(() => toastText().includes("כבר יש"), "duplicate login name refused");
+
+    // reset password
+    click(byText(".member", "סבא יוסף").querySelector("button.btn-small:not(.btn-danger-outline)"), "open reset");
+    const box = byText(".member", "סבא יוסף").querySelector(".reset-box");
+    ok(!box.hidden, "reset box opened");
+    type(box.querySelector("input"), "newpass2");
+    click(box.querySelector("button"), "save new password");
+    await until(() => s.logins["סבא יוסף"].password === "newpass2" && box.querySelector(".login-card"), "password reset with details card");
+
+    // remove
+    const row2 = byText(".member", "סבא יוסף");
+    click(row2.querySelector(".btn-danger-outline"), "remove");
+    click(row2.querySelector(".confirm .btn-danger"), "confirm remove");
+    await until(() => !s.members.some((x) => x.login_name === "סבא יוסף") && !s.logins["סבא יוסף"], "member and login removed");
   },
 
   async join() {

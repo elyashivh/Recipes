@@ -10,6 +10,18 @@ const pick = (obj, keys) => Object.fromEntries(keys.filter((k) => k in obj).map(
 
 export class OfflineError extends Error {}
 
+// Name-and-password logins: Supabase needs an email, so a login name maps to a made-up internal address.
+// "סבתא רחל" -> "u<32 hex>@family.invalid" (".invalid" can never receive mail). Spacing/case don't matter.
+export function normalizeLoginName(name) {
+  return String(name).normalize("NFC").trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+export async function loginEmail(name) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(normalizeLoginName(name)));
+  const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return `u${hex.slice(0, 32)}@family.invalid`;
+}
+
 // ".../auth/v1/verify?token=abc&type=magiclink&redirect_to=..." -> {tokenHash: "abc", type: "magiclink"}
 export function parseEmailLink(link) {
   let url;
@@ -34,6 +46,7 @@ function friendly(error) {
   if (/row-level security|permission denied/i.test(msg)) return new Error("אין לך הרשאה לפעולה הזו.");
   if (error?.code === "PGRST116") return new Error("המתכון לא נמצא, או שאין לך הרשאה לערוך אותו.");
   if (/rate limit|too many/i.test(msg)) return new Error("נשלחו יותר מדי בקשות. נסו שוב בעוד כמה דקות.");
+  if (/invalid login credentials/i.test(msg)) return new Error("השם או הסיסמה שגויים.");
   if (/expired|invalid.*(otp|token)/i.test(msg)) return new Error("הקוד שגוי או שפג תוקפו. בקשו קוד חדש.");
   return new Error(msg);
 }
@@ -69,6 +82,12 @@ export function createSupabaseData(sb) {
       const { tokenHash, type } = parseEmailLink(link);
       return run(sb.auth.verifyOtp({ token_hash: tokenHash, type }));
     },
+    // "name" is a login name the admin created, or an email (for accounts that set a password).
+    async signInWithPassword(name, password) {
+      const email = name.includes("@") ? name.trim() : await loginEmail(name);
+      return run(sb.auth.signInWithPassword({ email, password }));
+    },
+    setMyPassword: (password) => run(sb.auth.updateUser({ password })),
     signInWithGoogle: (redirectTo) => run(sb.auth.signInWithOAuth({ provider: "google", options: { redirectTo } })),
     signOut: () => sb.auth.signOut(),
 
@@ -81,7 +100,7 @@ export function createSupabaseData(sb) {
     async loadAll() {
       const [family, members, categories, recipes] = await Promise.all([
         run(sb.from("family").select("name").single()),
-        run(sb.from("members").select("user_id, display_name, email, role, joined_at")),
+        run(sb.from("members").select("user_id, display_name, login_name, email, role, joined_at")),
         run(sb.from("categories").select("*").order("sort").order("id")),
         run(sb.from("recipes").select("*").order("created_at", { ascending: false }).limit(5000)),
       ]);
@@ -103,7 +122,17 @@ export function createSupabaseData(sb) {
     // ----- members -----
     updateMyName: (userId, name) => run(sb.from("members").update({ display_name: name }).eq("user_id", userId)),
     setMemberRole: (userId, role) => run(sb.from("members").update({ role }).eq("user_id", userId)),
-    removeMember: (userId) => run(sb.from("members").delete().eq("user_id", userId)),
+    removeMember: (userId) => run(sb.rpc("remove_member", { p_user: userId })),
+    async createFamilyUser({ loginName, displayName, password, role }) {
+      return run(sb.rpc("create_family_user", {
+        p_login_email: await loginEmail(loginName),
+        p_login_name: loginName.trim().replace(/\s+/g, " "),
+        p_display_name: displayName.trim(),
+        p_password: password,
+        p_role: role,
+      }));
+    },
+    setUserPassword: (userId, password) => run(sb.rpc("set_family_user_password", { p_user: userId, p_password: password })),
     inviteCode: () => run(sb.rpc("invite_code")),
     newInviteCode: () => run(sb.rpc("new_invite_code")),
     renameFamily: (name) => run(sb.from("family").update({ name }).eq("id", 1)),

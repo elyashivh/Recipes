@@ -10,6 +10,22 @@ const pick = (obj, keys) => Object.fromEntries(keys.filter((k) => k in obj).map(
 
 export class OfflineError extends Error {}
 
+// ".../auth/v1/verify?token=abc&type=magiclink&redirect_to=..." -> {tokenHash: "abc", type: "magiclink"}
+export function parseEmailLink(link) {
+  let url;
+  try {
+    url = new URL(String(link).trim().match(/https?:\/\/\S+/)?.[0] || "");
+  } catch {
+    throw new Error("זה לא נראה כמו קישור הכניסה מהמייל. העתיקו את כל הקישור.");
+  }
+  const tokenHash = url.searchParams.get("token") || url.searchParams.get("token_hash");
+  const type = url.searchParams.get("type") || "magiclink";
+  if (!tokenHash || !/^(magiclink|signup|invite|email)$/.test(type)) {
+    throw new Error("זה לא נראה כמו קישור הכניסה מהמייל. העתיקו את כל הקישור.");
+  }
+  return { tokenHash, type };
+}
+
 function friendly(error) {
   const msg = error?.message || String(error);
   if (/Failed to fetch|NetworkError|Load failed|network/i.test(msg)) {
@@ -47,6 +63,12 @@ export function createSupabaseData(sb) {
     sendEmailCode: (email, redirectTo) =>
       run(sb.auth.signInWithOtp({ email, options: { emailRedirectTo: redirectTo, shouldCreateUser: true } })),
     verifyEmailCode: (email, token) => run(sb.auth.verifyOtp({ email, token, type: "email" })),
+    // Sign in with the link from the email, pasted into the app. Needed where the link would otherwise open in a
+    // different browser (e.g. the iPhone home-screen app keeps its own sign-in, separate from Safari).
+    verifyEmailLink(link) {
+      const { tokenHash, type } = parseEmailLink(link);
+      return run(sb.auth.verifyOtp({ token_hash: tokenHash, type }));
+    },
     signInWithGoogle: (redirectTo) => run(sb.auth.signInWithOAuth({ provider: "google", options: { redirectTo } })),
     signOut: () => sb.auth.signOut(),
 

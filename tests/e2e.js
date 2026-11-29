@@ -256,6 +256,19 @@ const scenarios = {
     await until(() => byText("p", "לחצו על הקישור"), "check-your-email screen");
     ok(!$("input[name=code]"), "no code box when emails have no code");
     ok(data._state.sentTo === "mom@example.com", "link requested");
+
+    // paste the link from the email (home-screen app / other browser)
+    $(".paste-link").open = true;
+    type($("input[name=link]"), "not a link");
+    $(".paste-link form").requestSubmit();
+    await until(() => toastText().includes("קישור הכניסה"), "garbage link rejected");
+    type($("input[name=link]"), "https://x.supabase.co/auth/v1/verify?token=bad&type=magiclink&redirect_to=https://e.x/");
+    $(".paste-link form").requestSubmit();
+    await until(() => toastText().includes("שגוי"), "wrong token rejected");
+    type($("input[name=link]"), "Sign in: https://x.supabase.co/auth/v1/verify?token=good-token&type=signup&redirect_to=https://e.x/");
+    $(".paste-link form").requestSubmit();
+    await until(() => byText("h1", "ברוכים הבאים"), "pasted link signs in");
+    ok(data._state.user?.email === "mom@example.com", "signed in with pasted link");
   },
 
   async join() {

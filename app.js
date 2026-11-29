@@ -175,6 +175,7 @@ function renderLogin(stage = { step: "email" }) {
       });
     });
     box.append(form, el("p", { class: "muted small", text: S.config.emailCodes ? "אין צורך בסיסמה: נשלח אליך מייל עם קישור וקוד כניסה." : "אין צורך בסיסמה: נשלח אליך מייל עם קישור כניסה." }));
+    if (!S.config.emailCodes && isInstalledApp()) box.append(pasteLinkForm(false));
   } else if (!S.config.emailCodes) {
     const again = el("button", { class: "btn btn-link", type: "button", text: "לא קיבלתי מייל / מייל אחר" });
     again.addEventListener("click", () => renderLogin({ step: "email", email: stage.email }));
@@ -182,9 +183,12 @@ function renderLogin(stage = { step: "email" }) {
       el("div", { class: "stack" },
         el("div", { class: "welcome-icon", text: "📧" }),
         el("p", {}, "שלחנו מייל אל ", el("b", { dir: "ltr", text: stage.email }), "."),
-        el("p", { text: "פתחו אותו ולחצו על הקישור (Sign in / Confirm) — הוא יחזיר אותך לכאן, מחובר/ת." }),
+        isInstalledApp()
+          ? el("p", { text: "כדי להתחבר כאן באפליקציה: במייל, לחצו לחיצה ארוכה על הקישור (Sign in / Confirm), בחרו \"העתקה\", והדביקו אותו למטה." })
+          : el("p", { text: "פתחו אותו ולחצו על הקישור (Sign in / Confirm) — הוא יחזיר אותך לכאן, מחובר/ת." }),
         el("p", { class: "muted small", text: "המייל באנגלית ומגיע מ-Supabase. לא מוצאים? בדקו בתיקיית הספאם." })
       ),
+      pasteLinkForm(isInstalledApp()),
       again
     );
   } else {
@@ -213,6 +217,32 @@ function renderLogin(stage = { step: "email" }) {
   }
   setScreen(box);
   box.querySelector("input")?.focus();
+}
+
+// Opened from the phone's home screen (its sign-in is separate from the regular browser's).
+function isInstalledApp() {
+  return Boolean(navigator.standalone || window.matchMedia?.("(display-mode: standalone)").matches);
+}
+
+// Sign in by pasting the link from the email, so the sign-in lands in this app/browser.
+function pasteLinkForm(open) {
+  const input = el("input", { name: "link", dir: "ltr", inputmode: "url", autocomplete: "off", placeholder: "https://…supabase.co/auth/v1/verify?…" });
+  const btn = el("button", { class: "btn btn-primary btn-block", type: "submit", text: "כניסה עם הקישור" });
+  const form = el("form", { class: "stack", novalidate: true },
+    el("label", { class: "field" }, el("span", { text: "הדביקו כאן את הקישור מהמייל" }), input), btn);
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    if (!input.value.trim()) return toast("הדביקו את הקישור מהמייל.", "error");
+    act(btn, "נכנס…", async () => {
+      await S.data.verifyEmailLink(input.value);
+      S.user = await S.data.getUser();
+      if (!S.user) throw new Error("הכניסה לא הצליחה. בקשו קישור חדש.");
+      S.data.onSignOut(() => location.reload());
+      await enterFamily();
+    });
+  });
+  return el("details", { class: "paste paste-link", open: open || null },
+    el("summary", { text: "פתחתם מאפליקציה במסך הבית, או שהקישור נפתח בדפדפן אחר?" }), form);
 }
 
 async function enterFamily() {

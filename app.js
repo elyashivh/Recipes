@@ -165,17 +165,27 @@ function renderLogin(stage = { step: "email" }) {
       ),
       el("button", { class: "btn btn-primary btn-block", type: "submit", text: S.config.emailCodes ? "שלחו לי קוד כניסה" : "שלחו לי קישור כניסה" })
     );
+    const paste = S.config.emailCodes ? null : pasteLinkForm(isInstalledApp());
     form.addEventListener("submit", (e) => {
       e.preventDefault();
       const email = form.elements.email.value.trim();
       if (!/^\S+@\S+\.\S+$/.test(email)) return toast("כתבו כתובת מייל תקינה.", "error");
       act(form.querySelector("button"), "שולח…", async () => {
-        await S.data.sendEmailCode(email, location.origin + location.pathname);
+        try {
+          await S.data.sendEmailCode(email, location.origin + location.pathname);
+        } catch (err) {
+          // Free email allows only a few emails an hour: a link from an earlier email still works.
+          if (paste && /יותר מדי/.test(err.message)) {
+            paste.open = true;
+            throw new Error("נשלחו יותר מדי מיילים בשעה האחרונה. אם יש לך קישור ממייל קודם — הדביקו אותו למטה. אחרת נסו שוב בעוד שעה.");
+          }
+          throw err;
+        }
         renderLogin({ step: "code", email });
       });
     });
     box.append(form, el("p", { class: "muted small", text: S.config.emailCodes ? "אין צורך בסיסמה: נשלח אליך מייל עם קישור וקוד כניסה." : "אין צורך בסיסמה: נשלח אליך מייל עם קישור כניסה." }));
-    if (!S.config.emailCodes && isInstalledApp()) box.append(pasteLinkForm(false));
+    if (paste) box.append(paste);
   } else if (!S.config.emailCodes) {
     const again = el("button", { class: "btn btn-link", type: "button", text: "לא קיבלתי מייל / מייל אחר" });
     again.addEventListener("click", () => renderLogin({ step: "email", email: stage.email }));
@@ -242,7 +252,7 @@ function pasteLinkForm(open) {
     });
   });
   return el("details", { class: "paste paste-link", open: open || null },
-    el("summary", { text: "פתחתם מאפליקציה במסך הבית, או שהקישור נפתח בדפדפן אחר?" }), form);
+    el("summary", { text: "יש לך כבר קישור כניסה מהמייל? הדביקו אותו כאן" }), form);
 }
 
 async function enterFamily() {

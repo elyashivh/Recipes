@@ -44,7 +44,11 @@ export function createFakeData(opts = {}) {
     _state: s,
     async getUser() { return s.user; },
     onSignOut() {},
-    async sendEmailCode(email) { await net(); s.sentTo = email; },
+    async sendEmailCode(email) {
+      await net();
+      if (s.rateLimited) throw new Error("נשלחו יותר מדי בקשות. נסו שוב בעוד כמה דקות.");
+      s.sentTo = email;
+    },
     async verifyEmailCode(email, token) {
       await net();
       if (token !== "123456") throw new Error("הקוד שגוי או שפג תוקפו. בקשו קוד חדש.");

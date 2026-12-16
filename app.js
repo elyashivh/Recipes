@@ -5,7 +5,7 @@ import { formatIngredient, parseIngredientLine, parseIngredientText, parseStepTe
 import {
   DIFFICULTY, ROLE, LIMITS, draftErrors, toOptionalInt, parseTags, totalMinutes, formatMinutes, matchesQuery, sortRecipes,
 } from "./recipe-rules.js";
-import { OfflineError } from "./data.js";
+import { OfflineError, parseFamilyLink } from "./data.js";
 
 const app = document.getElementById("app");
 const nav = document.getElementById("nav");
@@ -101,7 +101,10 @@ export async function start({ data, config }) {
   } catch {}
   cleanAuthHash();
   if (authError) toast(authError, "error");
-  if (!user) return renderLogin();
+  if (!user) {
+    const code = store.get("recipes.joinCode");
+    return code ? renderLinkJoin(code) : renderLogin();
+  }
   S.user = user;
   data.onSignOut(() => location.reload());
   await enterFamily();
@@ -144,6 +147,48 @@ function renderNotConfigured() {
   );
 }
 
+// Opened from the family link: just a name, no email or password. The browser remembers the person afterwards.
+function renderLinkJoin(code) {
+  nav.hidden = true;
+  const form = el("form", { class: "stack", novalidate: true },
+    el("label", { class: "field" },
+      el("span", { text: "איך לקרוא לך? *" }),
+      el("span", { class: "hint", text: "השם שבני המשפחה יראו, למשל \"סבתא רחל\"" }),
+      el("input", { name: "name", maxlength: "40", autocomplete: "name", required: true })),
+    el("button", { class: "btn btn-primary btn-block", type: "submit", text: "כניסה לספר המתכונים" })
+  );
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const name = form.elements.name.value.trim();
+    if (!name) return toast("כתבו איך לקרוא לך.", "error");
+    act(form.querySelector("button"), "נכנס…", async () => {
+      await S.data.signInWithFamilyLink();
+      S.user = await S.data.getUser();
+      if (!S.user) throw new Error("הכניסה לא הצליחה. נסו שוב.");
+      S.data.onSignOut(() => location.reload());
+      try {
+        await S.data.joinFamily(code, name);
+      } catch (err) {
+        store.set("recipes.joinCode", null);
+        renderJoin(true);
+        throw err;
+      }
+      store.set("recipes.joinCode", null);
+      await enterFamily();
+    });
+  });
+  const other = el("button", { class: "btn btn-link", type: "button", text: "יש לי שם וסיסמה / כניסה עם מייל" });
+  other.addEventListener("click", () => renderLogin({ step: "email", showPassword: true }));
+  setScreen(el("div", { class: "welcome welcome-form link-join" },
+    el("div", { class: "welcome-icon", text: "🍲" }),
+    el("h1", { text: "הוזמנת לספר המתכונים!" }),
+    el("p", { text: "כתבו איך לקרוא לך, וזהו. אין צורך במייל או בסיסמה." }),
+    form,
+    el("p", { class: "muted small", text: "בפעם הבאה הטלפון כבר יזכור אותך. אם תתנתקו, פשוט פותחים שוב את הקישור." }),
+    other));
+  form.elements.name.focus();
+}
+
 function renderLogin(stage = { step: "email" }) {
   nav.hidden = true;
   const box = el("div", { class: "welcome" },
@@ -153,7 +198,25 @@ function renderLogin(stage = { step: "email" }) {
   );
 
   if (stage.step === "email") {
-    // Main way in: the name and password the family admin created.
+    // Main way in: the family link the admin sent (by email or WhatsApp). Pasting it here helps in the
+    // home-screen app, which doesn't share the browser's sign-in.
+    const linkInput = el("input", { name: "familylink", dir: "ltr", inputmode: "url", autocomplete: "off", placeholder: "https://…?join=…" });
+    const linkForm = el("form", { class: "stack family-link-form", novalidate: true },
+      el("p", { text: "נכנסים עם הקישור שמנהל/ת המשפחה שולח/ת במייל. פשוט לוחצים עליו." }),
+      el("label", { class: "field" },
+        el("span", { text: "או מדביקים כאן את הקישור (או את קוד המשפחה)" }), linkInput),
+      el("button", { class: "btn btn-primary btn-block", type: "submit", text: "כניסה עם הקישור" })
+    );
+    linkForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const code = parseFamilyLink(linkInput.value);
+      if (!code) return toast("זה לא נראה כמו קישור המשפחה. העתיקו את כל הקישור מהמייל.", "error");
+      store.set("recipes.joinCode", code);
+      renderLinkJoin(code);
+    });
+    box.append(linkForm);
+
+    // Older ways in: the name and password the admin created, or email. Kept for people who already use them.
     const pw = el("form", { class: "stack login-form", novalidate: true },
       el("label", { class: "field" },
         el("span", { text: "שם" }),
@@ -175,7 +238,9 @@ function renderLogin(stage = { step: "email" }) {
         await enterFamily();
       });
     });
-    box.append(pw, el("p", { class: "muted small", text: "את השם והסיסמה מקבלים ממנהל/ת המשפחה." }));
+    box.append(el("details", { class: "paste password-login", open: stage.showPassword || null },
+      el("summary", { text: "כניסה עם שם וסיסמה" }),
+      pw, el("p", { class: "muted small", text: "את השם והסיסמה מקבלים ממנהל/ת המשפחה." })));
 
     // Email sign-in (used by the admin), tucked away.
     const emailBox = el("details", { class: "paste email-login", open: stage.showEmail || null },
@@ -1019,13 +1084,25 @@ function renderProfile() {
     toast("השם עודכן.");
   }));
 
-  const signOut = el("button", { class: "btn btn-block", type: "button", text: "יציאה מהחשבון" });
-  signOut.addEventListener("click", () => act(signOut, "יוצא…", async () => {
+  const doSignOut = async () => {
     store.set(cacheKey(), null);
     await S.data.signOut();
     location.hash = "";
     location.reload();
-  }));
+  };
+  const signOut = el("button", { class: "btn btn-block", type: "button", text: "יציאה מהחשבון" });
+  // Someone who came in with the family link has no password: signing out means coming back as someone new.
+  const linkSignOutBox = el("div", { class: "confirm confirm-block", hidden: true },
+    el("p", { text: "אחרי היציאה צריך לפתוח שוב את הקישור, ותיכנסו כחשבון חדש: לא תוכלו לערוך את המתכונים שהעליתם עד עכשיו. לצאת בכל זאת?" }),
+    el("button", { class: "btn btn-danger btn-small", type: "button", text: "יציאה" }),
+    el("button", { class: "btn btn-small", type: "button", text: "ביטול" }));
+  const [outYes, outNo] = linkSignOutBox.querySelectorAll("button");
+  outNo.addEventListener("click", () => (linkSignOutBox.hidden = true));
+  outYes.addEventListener("click", () => act(outYes, "יוצא…", doSignOut));
+  signOut.addEventListener("click", () => {
+    if (S.user.anonymous) linkSignOutBox.hidden = false;
+    else act(signOut, "יוצא…", doSignOut);
+  });
 
   setScreen(
     el("h1", { class: "page-title", text: "פרופיל ומשפחה" }),
@@ -1033,9 +1110,11 @@ function renderProfile() {
       el("h2", { class: "section-title", text: "הפרטים שלי" }),
       el("div", { class: "inline-form" }, nameInput, nameBtn),
       el("p", { class: "muted small" },
-        S.me.login_name ? `שם כניסה: ${S.me.login_name}` : el("span", { dir: "ltr", text: S.user.email || "" }),
+        S.me.login_name ? `שם כניסה: ${S.me.login_name}`
+          : S.user.anonymous ? "נכנסת עם קישור המשפחה"
+          : el("span", { dir: "ltr", text: S.user.email || "" }),
         ` · ${ROLE[S.me.role]}`),
-      myPasswordForm()
+      S.user.anonymous ? null : myPasswordForm()
     ),
     el("section", { class: "panel-box" },
       el("h2", { class: "section-title", text: `המתכונים שלי (${mine.length})` }),
@@ -1047,7 +1126,8 @@ function renderProfile() {
     isAdmin() ? familyNameSection() : null,
     isAdmin() ? categoriesSection() : null,
     isAdmin() ? backupSection() : null,
-    signOut
+    signOut,
+    linkSignOutBox
   );
 }
 
@@ -1140,7 +1220,7 @@ function membersSection() {
     const li = el("li", { class: "member" },
       el("div", { class: "member-info" },
         el("a", { class: "member-name", href: `#/search?author=${encodeURIComponent(m.user_id)}`, text: m.display_name + (isMe ? " (את/ה)" : "") }),
-        el("span", { class: "muted small", text: `${ROLE[m.role]} · ${count} מתכונים${m.login_name ? ` · כניסה בשם "${m.login_name}"` : ""}` })
+        el("span", { class: "muted small", text: `${ROLE[m.role]} · ${count} מתכונים${m.login_name ? ` · כניסה בשם "${m.login_name}"` : !m.email ? " · נכנס/ה עם הקישור" : ""}` })
       )
     );
     if (isAdmin() && !isMe) {
@@ -1195,7 +1275,18 @@ function inviteSection() {
   const codeEl = el("div", { class: "invite-code", dir: "ltr", text: "······" });
   const linkEl = el("p", { class: "invite-link small", dir: "ltr" });
   let code = null;
-  const show = (c) => { code = c; codeEl.textContent = c; linkEl.textContent = inviteLink(c); };
+  const mail = el("a", { class: "btn btn-small btn-mail", text: "✉️ שליחה במייל" });
+  const show = (c) => {
+    code = c;
+    codeEl.textContent = c;
+    linkEl.textContent = inviteLink(c);
+    const family = S.family.name || "המשפחה";
+    const body = `שלום!\n\nזה הקישור לספר המתכונים של ${family}:\n${inviteLink(c)}\n\n` +
+      "לוחצים עליו, כותבים איך לקרוא לך, וזהו. אין צורך בסיסמה.\n" +
+      "כדאי להוסיף את האתר למסך הבית של הטלפון, ואז הוא נפתח כמו אפליקציה.\n\n" +
+      "הקישור פרטי למשפחה, אז לא מעבירים אותו הלאה 🙂";
+    mail.href = `mailto:?subject=${encodeURIComponent(`ספר המתכונים של ${family} 🍲`)}&body=${encodeURIComponent(body)}`;
+  };
   S.data.inviteCode().then(show, (e) => { codeEl.textContent = "—"; toast(e.message, "error"); });
 
   const copy = el("button", { class: "btn btn-small", type: "button", text: "📋 העתקת קישור" });
@@ -1207,12 +1298,12 @@ function inviteSection() {
   const wa = el("button", { class: "btn btn-small btn-whatsapp", type: "button", text: "שליחה בוואטסאפ" });
   wa.addEventListener("click", () => {
     if (!code) return;
-    const text = `הצטרפו לספר המתכונים של ${S.family.name || "המשפחה"} 🍲\n${inviteLink(code)}\nקוד המשפחה: ${code}`;
+    const text = `ספר המתכונים של ${S.family.name || "המשפחה"} 🍲\n${inviteLink(code)}\nלוחצים, כותבים איך לקרוא לך, וזהו. בלי סיסמה.`;
     window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, "_blank", "noopener");
   });
 
   const confirmBox = el("span", { class: "confirm", hidden: true },
-    el("span", { text: "קישורים ישנים יפסיקו לעבוד. להחליף?" }),
+    el("span", { text: "הקישור הישן יפסיק לעבוד למי שעוד לא נכנס. מי שכבר בפנים נשאר. להחליף?" }),
     el("button", { class: "btn btn-danger btn-small", type: "button", text: "החלפה" }),
     el("button", { class: "btn btn-small", type: "button", text: "ביטול" }));
   const [yes, no] = confirmBox.querySelectorAll("button");
@@ -1220,15 +1311,15 @@ function inviteSection() {
   yes.addEventListener("click", () => act(yes, "מחליף…", async () => {
     show(await S.data.newInviteCode());
     confirmBox.hidden = true;
-    toast("נוצר קוד חדש.");
+    toast("נוצר קישור חדש. שלחו אותו מחדש למי שעוד לא נכנס.");
   }));
 
   return el("section", { class: "panel-box" },
-    el("h2", { class: "section-title", text: "הזמנת בני משפחה" }),
-    el("p", { class: "muted small", text: "שלחו את הקישור (למשל בוואטסאפ). מי שנכנס דרכו מצטרף כחבר/ת משפחה; אפשר לשנות לו תפקיד כאן למעלה." }),
+    el("h2", { class: "section-title", text: "קישור הכניסה למשפחה" }),
+    el("p", { class: "muted small", text: "כל מי שיש לו את הקישור נכנס ישר, בלי סיסמה: כותב את השם שלו ומתחיל. שלחו אותו רק לבני המשפחה. מי שנכנס מצטרף כחבר/ת משפחה; אפשר לשנות לו תפקיד כאן למעלה." }),
     codeEl, linkEl,
-    el("div", { class: "row-actions" }, wa, copy,
-      el("button", { class: "btn btn-small btn-link", type: "button", text: "קוד חדש", onclick: () => (confirmBox.hidden = false) })),
+    el("div", { class: "row-actions" }, mail, wa, copy,
+      el("button", { class: "btn btn-small btn-link", type: "button", text: "קישור חדש", onclick: () => (confirmBox.hidden = false) })),
     confirmBox
   );
 }

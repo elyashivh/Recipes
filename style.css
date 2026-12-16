@@ -331,3 +331,7 @@ input[type=color] { width: 48px; height: 44px; padding: 2px; border: 1.5px solid
 .login-card-details dd { margin: 0; font-weight: 800; font-size: 1.15rem; }
 .mono { font-family: ui-monospace, Menlo, monospace; letter-spacing: 0.05em; }
 .reset-box { flex-basis: 100%; display: grid; gap: 8px; margin-top: 8px; }
+
+/* names waiting for their first sign-in with the family link */
+.section-subtitle { font-size: 1rem; margin: 18px 0 6px; }
+.reserved-list .member-name { font-weight: 600; }

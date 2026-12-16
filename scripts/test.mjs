@@ -109,6 +109,17 @@ test("email link parsing", async () => {
   assert.throws(() => parseEmailLink("https://abc.supabase.co/auth/v1/verify?token=t&type=recovery"));
 });
 
+test("family link parsing", async () => {
+  const { parseFamilyLink } = await import("../data.js");
+  assert.equal(parseFamilyLink("https://elyashivh.github.io/Recipes/?join=abc234"), "ABC234");
+  assert.equal(parseFamilyLink("הקישור: https://elyashivh.github.io/Recipes/?join=ABC234 תודה"), "ABC234");
+  assert.equal(parseFamilyLink("https://x.y/?a=1&join=Q2W3E4#/home"), "Q2W3E4");
+  assert.equal(parseFamilyLink(" abc234 "), "ABC234");
+  assert.equal(parseFamilyLink("https://x.y/?join=ABC2345"), null);
+  assert.equal(parseFamilyLink("hello"), null);
+  assert.equal(parseFamilyLink(""), null);
+});
+
 let failed = 0;
 for (const [name, fn] of tests) {
   try {

@@ -46,6 +46,15 @@ export function parseEmailLink(link) {
   return { tokenHash, type };
 }
 
+// Why the family link didn't let someone in. reason: "code" or "name".
+export function joinError(result) {
+  const e = result === "wrong_name"
+    ? new Error("השם הזה לא ברשימה. כתבו אותו בדיוק כמו שקיבלתם ממנהל/ת המשפחה, או בקשו ממנו/ה להוסיף אותו.")
+    : new Error("קוד המשפחה שגוי. בדקו שהעתקתם את כל הקישור.");
+  e.reason = result === "wrong_name" ? "name" : "code";
+  return e;
+}
+
 function friendly(error) {
   const msg = error?.message || String(error);
   if (/Failed to fetch|NetworkError|Load failed|network/i.test(msg)) {
@@ -115,11 +124,24 @@ export function createSupabaseData(sb) {
     familyStatus: () => run(sb.rpc("family_status")),
     createFamily: (displayName, familyName) =>
       run(sb.rpc("create_family", { p_display_name: displayName, p_family_name: familyName })),
-    async joinFamily(code, displayName) {
-      // false = wrong code (with supabase/003-family-link.sql); older databases raise an error instead.
-      const joined = await run(sb.rpc("join_family", { p_code: code, p_display_name: displayName }));
-      if (joined === false) throw new Error("קוד המשפחה שגוי. בדקו שהעתקתם את כל הקישור.");
+    // Entering needs the family code and one of the names the admin set (supabase/004-reserved-names.sql).
+    async joinFamily(code, name) {
+      let result;
+      try {
+        result = await run(sb.rpc("join_family_by_name", { p_code: code, p_name: name }));
+      } catch (e) {
+        // A database without 004 yet: the older call (false = wrong code).
+        if (!/join_family_by_name|PGRST202|schema cache/i.test(e.message)) throw e;
+        const joined = await run(sb.rpc("join_family", { p_code: code, p_display_name: name }));
+        result = joined === false ? "wrong_code" : "ok";
+      }
+      if (result === "ok") return;
+      throw joinError(result);
     },
+    reservedNames: () => run(sb.rpc("reserved_names_list")),
+    reserveName: (name, role) => run(sb.rpc("reserve_name", { p_name: name.trim().replace(/\s+/g, " "), p_role: role })),
+    unreserveName: (id) => run(sb.rpc("unreserve_name", { p_id: id })),
+    letBackIn: (userId) => run(sb.rpc("let_back_in", { p_user: userId })),
 
     async loadAll() {
       const [family, members, categories, recipes] = await Promise.all([

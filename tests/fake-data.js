@@ -1,5 +1,5 @@
 // In-memory stand-in for data.js, used by the browser tests. Enforces the same rules as the database.
-import { OfflineError, parseEmailLink, normalizeLoginName } from "../data.js";
+import { OfflineError, parseEmailLink, normalizeLoginName, joinError } from "../data.js";
 
 const DEFAULT_CATS = [
   ["עוף ובשר", "🍗", "#c0392b"], ["דגים", "🐟", "#2e86c1"], ["מרקים", "🍲", "#d35400"], ["סלטים", "🥗", "#27ae60"],
@@ -31,6 +31,9 @@ export function createFakeData(opts = {}) {
     nextCat: 11,
     notify: null,
     logins: opts.logins ?? {}, // normalized login name -> {id, password}
+    reserved: opts.reserved ?? [], // names waiting for their first sign-in: {id, name, role, previous_user}
+    nextReserved: 100,
+    wrongTries: {}, // user id -> wrong codes/names
   };
   const net = async () => {
     await new Promise((r) => setTimeout(r, 15));
@@ -108,8 +111,35 @@ export function createFakeData(opts = {}) {
     async joinFamily(code, name) {
       await net();
       if (me()) return;
-      if (code.toUpperCase() !== s.code) throw new Error("קוד המשפחה שגוי. בדקו שהעתקתם את כל הקישור.");
-      s.members.push({ user_id: s.user.id, display_name: name, email: s.user.email, role: "member", joined_at: now() });
+      if ((s.wrongTries[s.user.id] || 0) >= 5) throw new Error("יותר מדי ניסיונות שגויים. בקשו קישור חדש ממנהל/ת המשפחה.");
+      const wrong = (what) => { s.wrongTries[s.user.id] = (s.wrongTries[s.user.id] || 0) + 1; throw joinError(what); };
+      if (code.toUpperCase() !== s.code) wrong("wrong_code");
+      const r = s.reserved.find((x) => normalizeLoginName(x.name) === normalizeLoginName(name));
+      if (!r) wrong("wrong_name");
+      s.members.push({ user_id: s.user.id, display_name: r.name, email: s.user.email ?? null, role: r.role, joined_at: now() });
+      if (r.previous_user) for (const x of s.recipes) if (x.created_by === r.previous_user) x.created_by = s.user.id;
+      s.reserved = s.reserved.filter((x) => x !== r);
+    },
+    async reservedNames() { await net(); admin(); return clone(s.reserved); },
+    async reserveName(name, role) {
+      await net();
+      admin();
+      const n = name.trim().replace(/\s+/g, " ");
+      const key = normalizeLoginName(n);
+      if (s.reserved.some((x) => normalizeLoginName(x.name) === key) ||
+          s.members.some((m) => normalizeLoginName(m.display_name) === key || (m.login_name && normalizeLoginName(m.login_name) === key))) {
+        throw new Error("כבר יש בן משפחה עם השם הזה");
+      }
+      s.reserved.push({ id: s.nextReserved++, name: n, role, previous_user: null, created_at: now() });
+    },
+    async unreserveName(id) { await net(); admin(); s.reserved = s.reserved.filter((x) => x.id !== id); },
+    async letBackIn(uid) {
+      await net();
+      admin();
+      const m = s.members.find((x) => x.user_id === uid);
+      if (!m || m.login_name || m.email) throw new Error("כניסה מחדש מתאימה רק למי שנכנס עם קישור המשפחה");
+      s.members = s.members.filter((x) => x !== m);
+      s.reserved.push({ id: s.nextReserved++, name: m.display_name, role: m.role, previous_user: uid, created_at: now() });
     },
     async loadAll() {
       await net();

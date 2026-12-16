@@ -362,7 +362,8 @@ const scenarios = {
 
   async join() {
     const admin = { user_id: "u-admin", display_name: "אבא", email: "a@example.com", role: "admin", joined_at: "2026-10-01T00:00:00Z" };
-    const data = createFakeData({ user: { id: "u-new", email: "new@example.com" }, members: [admin], recipes: [{ ...grandmaRecipe, created_by: "u-admin" }] });
+    const data = createFakeData({ user: { id: "u-new", email: "new@example.com" }, members: [admin], recipes: [{ ...grandmaRecipe, created_by: "u-admin" }],
+      reserved: [{ id: 1, name: "דודה מירי", role: "member", previous_user: null }] });
     start({ data, config: {} });
     await until(() => byText("h1", "הצטרפות"), "join screen");
     ok(!location.search.includes("join="), "invite code removed from address bar");
@@ -372,6 +373,10 @@ const scenarios = {
     $("form").requestSubmit();
     await until(() => toastText().includes("קוד המשפחה שגוי"), "wrong family code refused");
     type($("input[name=code]"), "abc234");
+    type($("input[name=name]"), "מירי");
+    $("form").requestSubmit();
+    await until(() => toastText().includes("השם הזה לא ברשימה"), "name not on the list refused");
+    type($("input[name=name]"), "דודה מירי");
     $("form").requestSubmit();
     await until(() => $$(".cat-tile").length === 10, "joined and sees home");
     ok(data._state.members.find((m) => m.user_id === "u-new").role === "member", "joined as member");
@@ -381,21 +386,29 @@ const scenarios = {
     ok(!$(".invite-code") && !$(".cat-admin"), "member sees no admin tools");
   },
 
-  // Opening the family link: a name, and you're in. No email, no password.
+  // Opening the family link: the name the admin set, and you're in. No email, no password.
   async familylink() {
     const admin = { user_id: "u-admin", display_name: "אבא", email: "a@example.com", role: "admin", joined_at: "2026-10-01T00:00:00Z" };
-    const data = createFakeData({ members: [admin], recipes: [{ ...grandmaRecipe, created_by: "u-admin" }] });
+    const data = createFakeData({ members: [admin], recipes: [{ ...grandmaRecipe, created_by: "u-admin" }],
+      reserved: [{ id: 1, name: "דוד משה", role: "viewer", previous_user: null }] });
     start({ data, config: {} });
     await until(() => byText("h1", "הוזמנת"), "family-link screen");
     ok(!location.search.includes("join="), "family code removed from address bar");
     ok(!$("input[type=password]") && !$("input[type=email]"), "no password or email asked");
     $("input[name=name]").form.requestSubmit();
-    await until(() => toastText().includes("איך לקרוא לך"), "name required");
-    type($("input[name=name]"), "דוד משה");
+    await until(() => toastText().includes("כתבו את השם"), "name required");
+    type($("input[name=name]"), "משה");
     $("input[name=name]").form.requestSubmit();
-    await until(() => $$(".cat-tile").length === 10, "in the family after typing a name");
+    await until(() => toastText().includes("השם הזה לא ברשימה"), "name not on the list refused");
+    ok(byText("h1", "הוזמנת") && data._state.user, "stays on the name screen to try again");
+    const firstUser = data._state.user.id;
+    type($("input[name=name]"), "  דוד   משה ");
+    $("input[name=name]").form.requestSubmit();
+    await until(() => $$(".cat-tile").length === 10, "in the family after typing the exact name");
+    ok(data._state.user.id === firstUser, "second try reused the same sign-in");
     const me = data._state.members.find((m) => m.display_name === "דוד משה");
-    ok(me && me.role === "member" && data._state.user.anonymous, "joined as member, with no email or password");
+    ok(me && me.role === "viewer" && data._state.user.anonymous, "joined with the role the admin set, no email or password");
+    ok(data._state.reserved.length === 0, "the name left the waiting list");
     ok(localStorage.getItem("recipes.joinCode") === null, "family code not kept after joining");
     ok(byText(".home-head", "דוד משה"), "greeted by name");
     await go("#/profile", () => byText("h2", "בני המשפחה"), "profile");
@@ -410,7 +423,7 @@ const scenarios = {
   // In the home-screen app (no link to click): paste the link or the code.
   async familylinkpaste() {
     const admin = { user_id: "u-admin", display_name: "אבא", email: "a@example.com", role: "admin", joined_at: "2026-10-01T00:00:00Z" };
-    const data = createFakeData({ members: [admin] });
+    const data = createFakeData({ members: [admin], reserved: [{ id: 1, name: "דודה מירי", role: "member", previous_user: null }] });
     start({ data, config: {} });
     await until(() => $("input[name=familylink]"), "login screen offers the family link first");
     ok($(".password-login") && !$(".password-login").open && $(".email-login") && !$(".email-login").open, "older sign-ins tucked away");
@@ -431,6 +444,54 @@ const scenarios = {
     type($("input[name=code]"), "ABC234");
     $("form").requestSubmit();
     await until(() => $$(".cat-tile").length === 10, "joined with the right code");
+  },
+
+  // The admin sets names in advance, sends the link, and lets someone back in after they lost their sign-in.
+  async reservednames() {
+    const me = { user_id: "u-me", display_name: "אבא", email: "me@example.com", role: "admin", joined_at: "2026-10-01T00:00:00Z" };
+    const moshe = { user_id: "anon-old", display_name: "דוד משה", email: null, role: "member", joined_at: "2026-10-02T00:00:00Z" };
+    const soup = { ...grandmaRecipe, id: "s1", title: "המרק של משה", created_by: "anon-old" };
+    const data = createFakeData({ user: { id: "u-me", email: "me@example.com" }, members: [me, moshe], recipes: [soup] });
+    const s = data._state;
+    start({ data, config: {} });
+    await until(() => $$(".cat-tile").length === 10, "admin home");
+    await go("#/profile", () => byText(".reserved-list li", "אין שמות"), "waiting list (empty)");
+    const form = $("input[name=reserve-name]").form;
+    ok([...form.elements["reserve-role"].options].map((o) => o.value).join() === "member,viewer", "link names are member or viewer");
+    form.requestSubmit();
+    await until(() => toastText().includes("כתבו שם"), "name required");
+    type(form.elements["reserve-name"], "  סבתא   רחל ");
+    form.elements["reserve-role"].value = "viewer";
+    form.requestSubmit();
+    await until(() => byText(".reserved-list .member-name", "סבתא רחל"), "name added to the waiting list");
+    ok(s.reserved[0].name === "סבתא רחל" && s.reserved[0].role === "viewer", "saved tidy, with the role");
+    ok(form.elements["reserve-name"].value === "", "form cleared");
+    const mail = byText(".reserved-list li", "סבתא רחל").querySelector("a.btn-mail");
+    ok(decodeURIComponent(mail.href).includes("?join=ABC234") && decodeURIComponent(mail.href).includes("את השם: סבתא רחל"), "email has the link and the name to type");
+    type(form.elements["reserve-name"], "סבתא רחל");
+    form.requestSubmit();
+    await until(() => toastText().includes("כבר יש"), "duplicate name refused");
+    type(form.elements["reserve-name"], "אבא");
+    form.requestSubmit();
+    await until(() => toastText().includes("כבר יש") && s.reserved.length === 1, "name of someone already in the family refused");
+    click(byText(".reserved-list li", "סבתא רחל").querySelector(".btn-danger-outline"), "cancel name");
+    await until(() => byText(".reserved-list li", "אין שמות") && !s.reserved.length, "name taken off the list");
+    ok(!byText(".member", "אבא (את/ה)").querySelector(".btn-again"), "no 'back in' for yourself");
+
+    // back in: moshe lost his sign-in
+    const row = byText(".member", "דוד משה");
+    click(row.querySelector(".btn-again"), "open back-in");
+    click(byText(".member", "דוד משה").querySelector(".confirm .btn-primary"), "confirm back-in");
+    await until(() => byText(".reserved-list .member-name", "דוד משה"), "name back on the waiting list");
+    ok(!s.members.some((m) => m.user_id === "anon-old") && s.reserved[0].previous_user === "anon-old", "old sign-in out, name waiting");
+    ok(byText(".reserved-list li", "דוד משה").textContent.includes("יחזרו"), "list says the recipes will come back");
+
+    // moshe opens the link again in a new browser
+    s.user = null;
+    localStorage.setItem("recipes.joinCode", "ABC234");
+    await data.signInWithFamilyLink();
+    await data.joinFamily("ABC234", "דוד משה");
+    ok(s.recipes[0].created_by === s.user.id && s.members.some((m) => m.user_id === s.user.id && m.display_name === "דוד משה"), "back in, with his recipes");
   },
 
   async viewer() {

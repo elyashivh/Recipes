@@ -38,6 +38,7 @@ insert into auth.users (id, email) values
 \ir schema.sql
 \ir 002-family-logins.sql
 \ir 003-family-link.sql
+\ir 004-reserved-names.sql
 
 -- helper: act as a user
 create function pg_temp.as_user(u text) returns void language sql as $$
@@ -73,28 +74,53 @@ select pg_temp.ok(public.my_role() = 'admin', 'first person becomes admin');
 select pg_temp.ok((select name from public.family) = 'משפחת כהן', 'family name set');
 select pg_temp.fails($$ select invite_code from public.family $$, 'invite code not readable directly');
 
--- ---- 2. joining ----
+-- ---- 2. joining: the admin sets the names in advance ----
+select pg_temp.fails($$ select public.reserve_name('אבא', 'member') $$, 'name already in the family refused');
+select pg_temp.fails($$ select public.reserve_name('כרמל', 'admin') $$, 'link names join as member or viewer only');
+select pg_temp.fails($$ select public.reserve_name('   ', 'member') $$, 'empty name refused');
+select public.reserve_name('  בוב  ', 'member');
+select public.reserve_name('כרמל', 'member');
+select public.reserve_name('Dana', 'viewer');
+select pg_temp.fails($$ select public.reserve_name('בוב', 'member') $$, 'reserved names are unique');
+select pg_temp.fails($$ select public.reserve_name('DANA', 'member') $$, 'uniqueness ignores English capitals');
+select pg_temp.ok((select count(*) from public.reserved_names_list()) = 3, 'admin sees 3 waiting names');
+select pg_temp.ok((select name from public.reserved_names_list() where role = 'viewer') = 'Dana', 'name kept as the admin wrote it');
+select pg_temp.fails($$ select * from public.reserved_names $$, 'waiting names not readable directly');
+
 select pg_temp.as_user('b');
+select pg_temp.fails($$ select public.reserve_name('זר', 'member') $$, 'outsider cannot add names');
+select pg_temp.fails($$ select * from public.reserved_names_list() $$, 'outsider cannot list names');
 select pg_temp.fails($$ select public.create_family('x', 'y') $$, 'second create_family refused');
 select pg_temp.ok((select count(*) from public.recipes) = 0 and (select count(*) from public.categories) = 0, 'outsider sees nothing');
 select pg_temp.ok(public.join_family('WRONG1', 'בוב') = false, 'wrong code refused');
+select pg_temp.ok(public.join_family_by_name('WRONG1', 'בוב') = 'wrong_code', 'wrong code reported as such');
 select pg_temp.ok(public.my_role() is null, 'wrong code does not let you in');
 select pg_temp.fails($$ select public.invite_code() $$, 'outsider cannot read code');
 reset role;
 select set_config('test.code', (select invite_code from public.family), false);
 set role authenticated;
-select public.join_family(lower(current_setting('test.code')), 'בוב');
+select pg_temp.ok(public.join_family_by_name(current_setting('test.code'), 'בובי') = 'wrong_name', 'name not on the list refused');
+select pg_temp.ok(public.my_role() is null, 'wrong name does not let you in');
+select pg_temp.ok(public.join_family_by_name(lower(current_setting('test.code')), ' בוב ') = 'ok', 'reserved name lets you in');
 select pg_temp.ok(public.my_role() = 'member', 'joined as member (code is case-insensitive)');
+select pg_temp.ok((select display_name from public.members where user_id = auth.uid()) = 'בוב', 'joined with the name the admin wrote');
 select pg_temp.ok((select count(*) from public.categories) = 10, 'member sees 10 default categories');
 
 select pg_temp.as_user('c');
-select pg_temp.ok(public.join_family(current_setting('test.code'), 'כרמל'), 'joined with the right code');
+select pg_temp.ok(public.join_family_by_name(current_setting('test.code'), 'בוב') = 'wrong_name', 'a name works only once');
+select pg_temp.ok(public.join_family(current_setting('test.code'), 'כרמל'), 'joined with the right code (older call)');
 select pg_temp.ok(public.join_family('WRONG1', 'כרמל'), 'already a member: true even with an old code');
+select pg_temp.as_user('a');
+select pg_temp.ok((select count(*) from public.reserved_names_list()) = 1, 'claimed names leave the list');
+select public.unreserve_name((select id from public.reserved_names_list() where name = 'Dana'));
+select pg_temp.ok((select count(*) from public.reserved_names_list()) = 0, 'admin takes a name off the list');
 
 -- ---- 2b. guessing the family code is limited ----
+select public.reserve_name('זר', 'member');
 select pg_temp.as_user('d');
-select public.join_family('WRONG' || n, 'זר') from generate_series(1, 5) n;
-select pg_temp.fails($$ select public.join_family(current_setting('test.code'), 'זר') $$, 'after 5 wrong codes even the right code is refused');
+select public.join_family('WRONG' || n, 'זר') from generate_series(1, 3) n;
+select public.join_family_by_name(current_setting('test.code'), 'לא ברשימה' || n) from generate_series(1, 2) n;
+select pg_temp.fails($$ select public.join_family(current_setting('test.code'), 'זר') $$, 'after 5 wrong codes or names even the right ones are refused');
 select pg_temp.ok(public.my_role() is null, 'guesser stays outside');
 select pg_temp.fails($$ select * from public.join_attempts $$, 'attempt counter is not readable');
 
@@ -181,12 +207,38 @@ select pg_temp.ok(not exists (select 1 from auth.users where id = current_settin
 set role authenticated;
 select pg_temp.as_user('a');
 
+-- ---- 5c. letting a link member back in ----
+reset role;
+insert into auth.users (id, email) values ('00000000-0000-0000-0000-0000000000e1', null), ('00000000-0000-0000-0000-0000000000e2', null);
+set role authenticated;
+select pg_temp.as_user('a');
+select public.reserve_name('דוד משה', 'member');
+select set_config('test.code', public.invite_code(), false); -- replaced in section 4
+select set_config('request.jwt.claim.sub', '00000000-0000-0000-0000-0000000000e1', false), set_config('request.jwt.claim.email', '', false);
+select pg_temp.ok(public.join_family_by_name(current_setting('test.code'), 'דוד משה') = 'ok', 'link member joins');
+insert into public.recipes (title, category_id, ingredients, steps) values ('המרק של משה', 3, '[{"name":"מים"}]', '[{"text":"מבשלים"}]');
+select pg_temp.as_user('b');
+select pg_temp.fails($$ select public.let_back_in('00000000-0000-0000-0000-0000000000e1') $$, 'member cannot let people back in');
+select pg_temp.as_user('a');
+select pg_temp.fails($$ select public.let_back_in('00000000-0000-0000-0000-00000000000b') $$, 'only for people who came in with the link');
+select pg_temp.fails($$ select public.let_back_in(auth.uid()) $$, 'not for yourself');
+select public.let_back_in('00000000-0000-0000-0000-0000000000e1');
+select pg_temp.ok(not exists (select 1 from public.members where user_id = '00000000-0000-0000-0000-0000000000e1'), 'old sign-in is out of the family');
+select pg_temp.ok((select previous_user from public.reserved_names_list() where name = 'דוד משה') = '00000000-0000-0000-0000-0000000000e1', 'name back on the list');
+select set_config('request.jwt.claim.sub', '00000000-0000-0000-0000-0000000000e2', false), set_config('request.jwt.claim.email', '', false);
+select pg_temp.ok(public.join_family_by_name(current_setting('test.code'), 'דוד משה') = 'ok', 'comes back with the same name');
+select pg_temp.ok((select created_by from public.recipes where title = 'המרק של משה') = '00000000-0000-0000-0000-0000000000e2', 'recipes moved to the new sign-in');
+update public.recipes set tips = 'עם הרבה אהבה' where title = 'המרק של משה';
+select pg_temp.ok((select tips from public.recipes where title = 'המרק של משה') = 'עם הרבה אהבה', 'can edit own recipe again');
+select pg_temp.as_user('a');
+
 -- ---- 6. signed-out visitors ----
 reset role;
 set role anon;
 select pg_temp.ok(public.ping() = 1, 'keep-alive ping works without signing in');
 select pg_temp.fails($$ select count(*) from public.recipes $$, 'signed-out visitor cannot read recipes');
 select pg_temp.fails($$ select public.family_status() $$, 'signed-out visitor cannot call family actions');
+select pg_temp.fails($$ select public.join_family_by_name('ABC234', 'x') $$, 'signed-out visitor cannot join');
 reset role;
 set role authenticated;
 select pg_temp.as_user('a');

@@ -37,6 +37,7 @@ insert into auth.users (id, email) values
 
 \ir schema.sql
 \ir 002-family-logins.sql
+\ir 003-family-link.sql
 
 -- helper: act as a user
 create function pg_temp.as_user(u text) returns void language sql as $$
@@ -76,7 +77,8 @@ select pg_temp.fails($$ select invite_code from public.family $$, 'invite code n
 select pg_temp.as_user('b');
 select pg_temp.fails($$ select public.create_family('x', 'y') $$, 'second create_family refused');
 select pg_temp.ok((select count(*) from public.recipes) = 0 and (select count(*) from public.categories) = 0, 'outsider sees nothing');
-select pg_temp.fails($$ select public.join_family('WRONG1', 'בוב') $$, 'wrong code refused');
+select pg_temp.ok(public.join_family('WRONG1', 'בוב') = false, 'wrong code refused');
+select pg_temp.ok(public.my_role() is null, 'wrong code does not let you in');
 select pg_temp.fails($$ select public.invite_code() $$, 'outsider cannot read code');
 reset role;
 select set_config('test.code', (select invite_code from public.family), false);
@@ -86,7 +88,15 @@ select pg_temp.ok(public.my_role() = 'member', 'joined as member (code is case-i
 select pg_temp.ok((select count(*) from public.categories) = 10, 'member sees 10 default categories');
 
 select pg_temp.as_user('c');
-select public.join_family(current_setting('test.code'), 'כרמל');
+select pg_temp.ok(public.join_family(current_setting('test.code'), 'כרמל'), 'joined with the right code');
+select pg_temp.ok(public.join_family('WRONG1', 'כרמל'), 'already a member: true even with an old code');
+
+-- ---- 2b. guessing the family code is limited ----
+select pg_temp.as_user('d');
+select public.join_family('WRONG' || n, 'זר') from generate_series(1, 5) n;
+select pg_temp.fails($$ select public.join_family(current_setting('test.code'), 'זר') $$, 'after 5 wrong codes even the right code is refused');
+select pg_temp.ok(public.my_role() is null, 'guesser stays outside');
+select pg_temp.fails($$ select * from public.join_attempts $$, 'attempt counter is not readable');
 
 -- ---- 3. recipes ----
 select pg_temp.as_user('b');

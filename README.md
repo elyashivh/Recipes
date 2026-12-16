@@ -4,11 +4,14 @@ A private recipe book for one family: https://elyashivh.github.io/Recipes/
 
 Built to the spec "אפיון אפליקציה: ספר המתכונים המשפחתי", phase 1 (MVP: F1–F3, F5–F8).
 
-- Relatives sign in with a **name and password** that the admin creates for them (פרופיל → הוספת בן/בת משפחה),
-  so they never need email. The admin can reset passwords and remove people. Behind the scenes each login name maps
-  to a made-up address `u<hash>@family.invalid` that never receives mail.
-- Email sign-in (link, or Google) is also available, mainly for the admin. The first person creates the family and
-  becomes its admin; people can also join with an invite link or the 6-character family code.
+- **The family link is the way in.** The admin sends it by email (or WhatsApp) from **פרופיל → קישור הכניסה למשפחה**.
+  Whoever opens it types the name the family will see, and is in: no email, no password. The browser remembers them
+  (a Supabase anonymous sign-in joined to the family). In the home-screen app, which doesn't share the browser's
+  sign-in, they paste the link (or the 6-character code) on the first screen. **קישור חדש** stops the old link
+  for anyone not yet inside; people already inside stay. After 5 wrong codes a browser must get a fresh link.
+- Older ways in still work, for people who already use them: a **name and password** the admin created
+  (each login name maps to a made-up address `u<hash>@family.invalid`), and email sign-in (link, or Google).
+  The first person creates the family and becomes its admin.
 - Roles: **admin** (invites, roles, categories), **member** (adds recipes), **viewer** (reads only).
   Everyone, admins included, edits and deletes only the recipes they uploaded.
 - Recipes have a header (category + optional second category, description, source, times, servings, difficulty, tags),
@@ -27,16 +30,19 @@ notifications, WhatsApp sharing of a recipe, import, shopping list, PDF book, ve
 1. Create a free account at https://supabase.com and a **New project** (any name, e.g. `recipes`; pick the
    region closest to you; save the database password somewhere safe).
 2. **SQL Editor → New query**: paste all of [`supabase/schema.sql`](supabase/schema.sql) and press **Run**;
-   then do the same with [`supabase/002-family-logins.sql`](supabase/002-family-logins.sql).
-3. **Authentication → URL Configuration**: set **Site URL** to `https://elyashivh.github.io/Recipes/`
+   then do the same with [`supabase/002-family-logins.sql`](supabase/002-family-logins.sql) and
+   [`supabase/003-family-link.sql`](supabase/003-family-link.sql). None of them deletes family data, and 003 is
+   safe to run on a database that already has recipes.
+3. **Authentication → Sign In / Providers**: turn on **Allow anonymous sign-ins** (needed for the family link).
+4. **Authentication → URL Configuration**: set **Site URL** to `https://elyashivh.github.io/Recipes/`
    and add the same address under **Redirect URLs**.
-4. Sign-in emails: on the free plan with Supabase's built-in email, the email templates can't be edited, so the
+5. Sign-in emails: on the free plan with Supabase's built-in email, the email templates can't be edited, so the
    email is Supabase's English "Sign in / Confirm" message with a link (no code). If you later add a free SMTP
    service (Authentication → SMTP), you can add `{{ .Token }}` to the templates and set `emailCodes: true` in
    `config.js` to also allow typing a code.
-5. **Project Settings → API**: copy the **Project URL** and the **anon / publishable** key into [`config.js`](config.js).
+6. **Project Settings → API**: copy the **Project URL** and the **anon / publishable** key into [`config.js`](config.js).
    Both are safe to publish; the database only lets in signed-in family members.
-6. Open the site and sign in first — you become the family's admin. Then share the invite from **פרופיל**.
+7. Open the site and sign in first — you become the family's admin. Then send the family link from **פרופיל**.
 
 Optional: **Google sign-in** (Authentication → Providers → Google, needs a Google Cloud OAuth client), then set
 `googleSignIn: true` in `config.js`. Recommended if many relatives join at once: Supabase's built-in email

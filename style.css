@@ -231,6 +231,10 @@ input[type=color] { width: 48px; height: 44px; padding: 2px; border: 1.5px solid
 .tips p { margin: 0; }
 
 .confirm { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 12px; border-radius: 12px; background: var(--err-bg); color: var(--err-text); }
+.confirm-block { margin-top: 10px; }
+.confirm-block p { margin: 0; flex-basis: 100%; }
+.family-link-form { margin-bottom: 8px; }
+.password-login { margin-top: 4px; }
 
 /* ---------- wizard ---------- */
 .wiz-steps { list-style: none; padding: 0; margin: 8px 0 16px; display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }

@@ -211,11 +211,12 @@ const scenarios = {
     await go("#/profile", () => byText("h2", "בני המשפחה"), "profile");
     await until(() => $(".invite-code").textContent === "ABC234", "invite code shown to admin");
     ok($(".invite-link").textContent.endsWith("?join=ABC234"), "invite link");
+    ok(decodeURIComponent($(".btn-mail").href).includes("?join=ABC234"), "email button carries the family link");
     const roleSelect = byText(".member", "סבתא רחל").querySelector("select");
     roleSelect.value = "viewer";
     roleSelect.dispatchEvent(new Event("change"));
     await until(() => s.members.find((m) => m.user_id === "u-grandma").role === "viewer", "admin changed role");
-    click(byText(".panel-box .btn-link", "קוד חדש"), "new code");
+    click(byText(".panel-box .btn-link", "קישור חדש"), "new link");
     click(byText(".confirm button", "החלפה"), "confirm new code");
     await until(() => $(".invite-code").textContent === "NEW567", "invite code replaced");
 
@@ -380,6 +381,58 @@ const scenarios = {
     ok(!$(".invite-code") && !$(".cat-admin"), "member sees no admin tools");
   },
 
+  // Opening the family link: a name, and you're in. No email, no password.
+  async familylink() {
+    const admin = { user_id: "u-admin", display_name: "אבא", email: "a@example.com", role: "admin", joined_at: "2026-10-01T00:00:00Z" };
+    const data = createFakeData({ members: [admin], recipes: [{ ...grandmaRecipe, created_by: "u-admin" }] });
+    start({ data, config: {} });
+    await until(() => byText("h1", "הוזמנת"), "family-link screen");
+    ok(!location.search.includes("join="), "family code removed from address bar");
+    ok(!$("input[type=password]") && !$("input[type=email]"), "no password or email asked");
+    $("input[name=name]").form.requestSubmit();
+    await until(() => toastText().includes("איך לקרוא לך"), "name required");
+    type($("input[name=name]"), "דוד משה");
+    $("input[name=name]").form.requestSubmit();
+    await until(() => $$(".cat-tile").length === 10, "in the family after typing a name");
+    const me = data._state.members.find((m) => m.display_name === "דוד משה");
+    ok(me && me.role === "member" && data._state.user.anonymous, "joined as member, with no email or password");
+    ok(localStorage.getItem("recipes.joinCode") === null, "family code not kept after joining");
+    ok(byText(".home-head", "דוד משה"), "greeted by name");
+    await go("#/profile", () => byText("h2", "בני המשפחה"), "profile");
+    ok(byText(".panel-box p", "נכנסת עם קישור המשפחה"), "profile says how you came in");
+    ok(!byText("summary", "סיסמה"), "no password settings for link users");
+    click(byText("button", "יציאה מהחשבון"), "sign out");
+    ok(!$(".confirm-block").hidden && data._state.user, "warns before signing out");
+    click(byText(".confirm-block button", "ביטול"), "cancel sign out");
+    ok(data._state.user && $(".confirm-block").hidden, "still signed in");
+  },
+
+  // In the home-screen app (no link to click): paste the link or the code.
+  async familylinkpaste() {
+    const admin = { user_id: "u-admin", display_name: "אבא", email: "a@example.com", role: "admin", joined_at: "2026-10-01T00:00:00Z" };
+    const data = createFakeData({ members: [admin] });
+    start({ data, config: {} });
+    await until(() => $("input[name=familylink]"), "login screen offers the family link first");
+    ok($(".password-login") && !$(".password-login").open && $(".email-login") && !$(".email-login").open, "older sign-ins tucked away");
+    type($("input[name=familylink]"), "hello");
+    $("input[name=familylink]").form.requestSubmit();
+    await until(() => toastText().includes("קישור המשפחה"), "garbage refused");
+    type($("input[name=familylink]"), "https://elyashivh.github.io/Recipes/?join=zzz999");
+    $("input[name=familylink]").form.requestSubmit();
+    await until(() => byText("h1", "הוזמנת"), "pasted link opens the name screen");
+    data._state.anonymousDisabled = true;
+    type($("input[name=name]"), "דודה מירי");
+    $("input[name=name]").form.requestSubmit();
+    await until(() => toastText().includes("עוד לא הופעלה"), "clear message when link sign-in is off in Supabase");
+    data._state.anonymousDisabled = false;
+    $("input[name=name]").form.requestSubmit();
+    await until(() => byText("h1", "הצטרפות") && toastText().includes("קוד המשפחה שגוי"), "wrong code: asks for the code");
+    type($("input[name=name]"), "דודה מירי");
+    type($("input[name=code]"), "ABC234");
+    $("form").requestSubmit();
+    await until(() => $$(".cat-tile").length === 10, "joined with the right code");
+  },
+
   async viewer() {
     const data = createFakeData({
       user: { id: "u-grandpa", email: "gp@example.com" },
@@ -413,7 +466,7 @@ const scenarios = {
 (async () => {
   try {
     localStorage.clear();
-    if (scenario === "join") history.replaceState(null, "", location.pathname + "?s=join&join=ABC234");
+    if (scenario === "join" || scenario === "familylink") history.replaceState(null, "", location.pathname + `?s=${scenario}&join=ABC234`);
     await scenarios[scenario]();
     done(`PASS [${scenario}] ${log.length} checks`);
   } catch (e) {

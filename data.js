@@ -22,6 +22,14 @@ export async function loginEmail(name) {
   return `u${hex.slice(0, 32)}@family.invalid`;
 }
 
+// The family link ("...?join=ABC234") or just the code -> "ABC234". null if neither.
+export function parseFamilyLink(text) {
+  const t = String(text ?? "").trim();
+  const fromLink = t.match(/[?&#]join=([A-Za-z0-9]{6})(?![A-Za-z0-9])/);
+  if (fromLink) return fromLink[1].toUpperCase();
+  return /^[A-Za-z0-9]{6}$/.test(t) ? t.toUpperCase() : null;
+}
+
 // ".../auth/v1/verify?token=abc&type=magiclink&redirect_to=..." -> {tokenHash: "abc", type: "magiclink"}
 export function parseEmailLink(link) {
   let url;
@@ -68,7 +76,7 @@ export function createSupabaseData(sb) {
     async getUser() {
       const { data } = await sb.auth.getSession();
       const u = data.session?.user;
-      return u ? { id: u.id, email: u.email } : null;
+      return u ? { id: u.id, email: u.email || null, anonymous: Boolean(u.is_anonymous) } : null;
     },
     onSignOut(cb) {
       sb.auth.onAuthStateChange((event) => { if (event === "SIGNED_OUT") cb(); });
@@ -89,13 +97,29 @@ export function createSupabaseData(sb) {
     },
     setMyPassword: (password) => run(sb.auth.updateUser({ password })),
     signInWithGoogle: (redirectTo) => run(sb.auth.signInWithOAuth({ provider: "google", options: { redirectTo } })),
+    // Entering with the family link: a sign-in with no email or password, kept in this browser.
+    // Needs "Allow anonymous sign-ins" on in Supabase (Authentication → Sign In / Providers).
+    async signInWithFamilyLink() {
+      try {
+        return await run(sb.auth.signInAnonymously());
+      } catch (e) {
+        if (/anonymous.*disabled|disabled.*anonymous/i.test(e.message)) {
+          throw new Error("הכניסה עם קישור עוד לא הופעלה. מנהל/ת האתר צריך להפעיל אותה ב-Supabase.");
+        }
+        throw e;
+      }
+    },
     signOut: () => sb.auth.signOut(),
 
     // ----- family -----
     familyStatus: () => run(sb.rpc("family_status")),
     createFamily: (displayName, familyName) =>
       run(sb.rpc("create_family", { p_display_name: displayName, p_family_name: familyName })),
-    joinFamily: (code, displayName) => run(sb.rpc("join_family", { p_code: code, p_display_name: displayName })),
+    async joinFamily(code, displayName) {
+      // false = wrong code (with supabase/003-family-link.sql); older databases raise an error instead.
+      const joined = await run(sb.rpc("join_family", { p_code: code, p_display_name: displayName }));
+      if (joined === false) throw new Error("קוד המשפחה שגוי. בדקו שהעתקתם את כל הקישור.");
+    },
 
     async loadAll() {
       const [family, members, categories, recipes] = await Promise.all([

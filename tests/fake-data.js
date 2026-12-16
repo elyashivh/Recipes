@@ -91,6 +91,11 @@ export function createFakeData(opts = {}) {
       entry.password = password;
     },
     async signInWithGoogle() {},
+    async signInWithFamilyLink() {
+      await net();
+      if (s.anonymousDisabled) throw new Error("הכניסה עם קישור עוד לא הופעלה. מנהל/ת האתר צריך להפעיל אותה ב-Supabase.");
+      s.user = { id: `anon-${++s.seq}`, email: null, anonymous: true };
+    },
     async signOut() { s.user = null; },
 
     async familyStatus() { await net(); return { family_exists: s.members.length > 0, role: me()?.role ?? null }; },
@@ -102,7 +107,8 @@ export function createFakeData(opts = {}) {
     },
     async joinFamily(code, name) {
       await net();
-      if (code !== s.code) throw new Error("קוד המשפחה שגוי");
+      if (me()) return;
+      if (code.toUpperCase() !== s.code) throw new Error("קוד המשפחה שגוי. בדקו שהעתקתם את כל הקישור.");
       s.members.push({ user_id: s.user.id, display_name: name, email: s.user.email, role: "member", joined_at: now() });
     },
     async loadAll() {
